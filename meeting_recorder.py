@@ -80,6 +80,7 @@ CHUNK_MIN = float(_cfg("chunk_min", "MR_CHUNK_MIN", "10", cli="--chunk-min"))
 CHUNK_SEC = max(30, int(CHUNK_MIN * 60))
 END_GRACE_SEC = max(0, int(float(_cfg("end_grace_min", "MR_END_GRACE_MIN", "5")) * 60))
 AUDIO_KEEP_DAYS = int(_cfg("audio_keep_days", "MR_AUDIO_KEEP_DAYS", "7"))  # -1 forever, 0 delete when done
+NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() in ("1", "true", "yes")  # popup when a recap is ready
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
@@ -743,6 +744,14 @@ def find_claude():
     return None
 
 
+# Isolated headless run: no user/plugin hooks, no MCP servers, no tools, no saved session.
+# Without this, a user's own Claude Code hooks/plugins run inside the recap call (seen in
+# testing: a Stop hook made a check take 83 s and replaced the answer). --bare is not
+# usable: it only accepts API-key auth, not the Claude subscription login.
+CLAUDE_FLAGS = ["--output-format", "text", "--setting-sources", "project",
+                "--strict-mcp-config", "--tools", "", "--no-session-persistence"]
+
+
 def make_recap(transcript_text, when=""):
     """Ask the local Claude Code CLI for a Markdown recap. Returns None on failure."""
     import subprocess, tempfile
@@ -751,7 +760,7 @@ def make_recap(transcript_text, when=""):
         log.warning("claude CLI not found, skip recap"); return None
     prompt = RECAP_PROMPT.format(when=when) + transcript_text
     try:
-        r = subprocess.run([exe, "-p", "--output-format", "text"], input=prompt,
+        r = subprocess.run([exe, "-p"] + CLAUDE_FLAGS, input=prompt,
                            capture_output=True, text=True, encoding="utf-8",
                            timeout=900, cwd=tempfile.gettempdir(),
                            creationflags=CREATE_NO_WINDOW)
@@ -822,6 +831,34 @@ def _html_path(m, started):
     while os.path.exists(path):
         path = os.path.join(folder, f"{base}_{n}.html"); n += 1
     return path
+
+
+def notify(status, html_path, when):
+    """Non-blocking Windows popup for the user (the worker must not wait on a click)."""
+    if not NOTIFY:
+        return
+    if status == "recap_failed":
+        text = (f"Cuộc họp {when}: đã có transcript nhưng CHƯA tạo được biên bản "
+                "(Claude chưa đăng nhập, hết hạn đăng nhập hoặc mất mạng).\n\n"
+                "Cách sửa: mở cmd, chạy  claude  để đăng nhập lại. Chương trình sẽ tự thử lại "
+                "khi khởi động lại máy.\n\nMở file transcript ngay?")
+        flags = 0x04 | 0x30  # MB_YESNO | MB_ICONWARNING
+    else:
+        text = f"Biên bản cuộc họp {when} đã sẵn sàng.\n\nMở ngay?"
+        if status == "partial":
+            text = f"Biên bản cuộc họp {when} đã sẵn sàng (một vài đoạn bị lỗi chép lời).\n\nMở ngay?"
+        flags = 0x04 | 0x40  # MB_YESNO | MB_ICONINFORMATION
+
+    def _show():
+        try:
+            import ctypes
+            r = ctypes.windll.user32.MessageBoxW(None, text, "Teams Meeting Recorder",
+                                                 flags | 0x40000 | 0x10000)  # TOPMOST | SETFOREGROUND
+            if r == 6:  # IDYES
+                os.startfile(html_path)
+        except Exception:
+            log.exception("notify failed")
+    threading.Thread(target=_show, daemon=True, name="notify").start()
 
 
 def delete_audio(sess_dir):
@@ -924,6 +961,8 @@ def finalize_session(sess_dir, force=False):
     write_json(mp, m)
     slog(sess_dir, logging.INFO if status == "done" else logging.WARNING,
          "finalized: status=%s, %d segs, html=%s", status, len(merged), html_path)
+    if not force:  # background meetings only; manual reprocess prints the result itself
+        notify(status, html_path, when)
     if status == "done" and AUDIO_KEEP_DAYS == 0:
         delete_audio(sess_dir)
     return html_path
@@ -1033,6 +1072,9 @@ def watch():
     log.info("watcher started (model=%s, lang=%s, chunk=%ss, end_grace=%ss, out=%s, data=%s)",
              MODEL, LANGUAGE, CHUNK_SEC, END_GRACE_SEC, OUT_DIR, DATA_DIR)
     threading.Thread(target=worker_loop, daemon=True, name="worker").start()
+    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+        log.warning("CLAUDE_CODE_OAUTH_TOKEN not set: the normal Claude login expires after a few days, "
+                    "then recaps fail. Run CAI_DAT.cmd (token step) or: claude setup-token + setx.")
     sess = None
     for d in pending_sessions():
         m = read_json(manifest_path(d), {})
@@ -1169,6 +1211,11 @@ def recap_standalone(md_path):
 
 
 def main(argv):
+    for stream in (sys.stdout, sys.stderr):  # None under pythonw; cmd consoles cannot print everything
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     argv = list(argv)
     if "--supervise" in argv:
         supervise(argv); return

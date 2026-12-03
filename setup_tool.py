@@ -24,6 +24,9 @@ TASK = "Teams Meeting Recorder"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "TeamsMeetingRecorder"
 CREATE_NO_WINDOW = 0x08000000
+# same isolated flags as meeting_recorder.CLAUDE_FLAGS (no user hooks/plugins/MCP/tools)
+CLAUDE_FLAGS = ["--output-format", "text", "--setting-sources", "project",
+                "--strict-mcp-config", "--tools", "", "--no-session-persistence"]
 DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
 
 
@@ -335,8 +338,9 @@ def status(lines=15):
     _ok(_hf_model_cached(model), f"Whisper model {model} downloaded", "run scripts\\install.cmd")
     claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
     _ok(os.path.exists(claude), f"Claude Code CLI ({claude})", "install Claude Code, see README")
-    print("  [ --] CLAUDE_CODE_OAUTH_TOKEN " + ("set (long-lived login)" if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
-          else "not set (optional: claude setup-token, then setx CLAUDE_CODE_OAUTH_TOKEN ...)"))
+    _ok(bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")),
+        "long-lived Claude token (CLAUDE_CODE_OAUTH_TOKEN) - without it the normal login expires in a few days",
+        "run CAI_DAT.cmd again and answer Y to the token question")
     has_task, run_val = task_exists(), run_key_value()
     task_lines = []
     if has_task:
@@ -383,11 +387,81 @@ def status(lines=15):
         print("  (no log yet today)")
 
 
+# ---------------- desktop shortcuts / token ----------------
+
+SHORTCUT_FOLDER = "Bien ban cuoc hop.url"
+SHORTCUT_STATUS = "Kiem tra ghi am cuoc hop.cmd"
+
+
+def desktop_dir():
+    """Real Desktop folder (may be redirected to OneDrive)."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders") as k:
+            d = os.path.expandvars(winreg.QueryValueEx(k, "Desktop")[0])
+            if os.path.isdir(d):
+                return d
+    except OSError:
+        pass
+    return os.path.join(os.path.expanduser("~"), "Desktop")
+
+
+def out_dir():
+    s = read_settings()
+    return os.path.expandvars(os.environ.get("MR_OUT_DIR") or s.get("out_dir") or "") or \
+        os.path.join(os.path.expanduser("~"), "Documents", "MeetingNotes")
+
+
+def shortcuts(create=True):
+    import pathlib
+    desk = desktop_dir()
+    folder_lnk, status_lnk = os.path.join(desk, SHORTCUT_FOLDER), os.path.join(desk, SHORTCUT_STATUS)
+    if not create:
+        for p in (folder_lnk, status_lnk):
+            if os.path.exists(p):
+                os.remove(p); print(f"removed {p}")
+        return
+    os.makedirs(out_dir(), exist_ok=True)
+    with open(folder_lnk, "w", encoding="utf-8") as f:
+        f.write("[InternetShortcut]\nURL=" + pathlib.Path(out_dir()).as_uri() + "\n"
+                "IconFile=%SystemRoot%\\System32\\imageres.dll\nIconIndex=3\n")
+    with open(status_lnk, "w", encoding="ascii", errors="replace", newline="\r\n") as f:
+        f.write("@echo off\ntitle Kiem tra ghi am cuoc hop\n"
+                f'call "{os.path.join(ROOT, "scripts", "status.cmd")}"\n'
+                "echo.\necho Neu co dong [!!] hay chup man hinh gui nguoi ho tro.\n"
+                f'echo Khoi dong lai trinh ghi am: "{os.path.join(ROOT, "scripts", "restart.cmd")}"\npause\n')
+    print(f"Desktop shortcuts: {folder_lnk}\n                   {status_lnk}")
+
+
+def set_token(token):
+    """Store CLAUDE_CODE_OAUTH_TOKEN for the user (like setx) and restart the recorder
+    so the background process picks it up."""
+    token = token.strip().strip('"')
+    if not token.startswith("sk-ant-"):
+        print("Token khong hop le (phai bat dau bang sk-ant-). Bo qua."); return 1
+    rc, out = _run(["setx", "CLAUDE_CODE_OAUTH_TOKEN", token])
+    if rc != 0:
+        print(f"Khong luu duoc token: {out.strip()}"); return 1
+    os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
+    if os.path.exists(claude):
+        r = subprocess.run([claude, "-p", "Reply with the single word OK"] + CLAUDE_FLAGS,
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
+                           cwd=tempfile.gettempdir(), creationflags=CREATE_NO_WINDOW)
+        print("Token OK: Claude tra loi duoc." if r.returncode == 0 else
+              f"Canh bao: Claude chua dung duoc token ({(r.stderr or r.stdout).strip()[:200]})")
+    if task_exists() or run_key_value():
+        stop(); start()
+    print("Da luu token dai han (CLAUDE_CODE_OAUTH_TOKEN).")
+    return 0
+
+
 # ---------------- uninstall ----------------
 
 def uninstall(remove_data, remove_model):
     stop()
     unregister()
+    shortcuts(create=False)
     if remove_data:
         base = base_dir()
         for d in ("data", "logs"):
@@ -402,6 +476,11 @@ def uninstall(remove_data, remove_model):
 
 
 def main(argv):
+    for stream in (sys.stdout, sys.stderr):  # cmd consoles cannot print every character
+        try:
+            stream.reconfigure(errors="replace")
+        except Exception:
+            pass
     cmd = argv[1] if len(argv) > 1 else "status"
     if cmd == "register":
         if "--chunk-min" in argv:
@@ -422,6 +501,10 @@ def main(argv):
         sys.exit(selftest(secs, argv[3] if len(argv) > 3 else None))
     elif cmd == "set" and len(argv) >= 4:
         set_setting(argv[2], argv[3])
+    elif cmd == "shortcuts":
+        shortcuts()
+    elif cmd == "set-token" and len(argv) >= 3:
+        sys.exit(set_token(argv[2]))
     elif cmd == "ensure-settings":
         ensure_settings()
     elif cmd == "uninstall":

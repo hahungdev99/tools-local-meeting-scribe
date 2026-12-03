@@ -8,6 +8,26 @@ Cài đặt và vận hành **chỉ bằng Command Prompt (cmd)**: không cần 
 
 ---
 
+## Dành cho người không biết code (3 bước)
+
+1. **Tải về:** trên trang GitHub bấm **Code → Download ZIP**, giải nén vào một thư mục cố định, ví dụ `C:\Users\<tên bạn>\MeetingScribe`. Đừng để trong Downloads rồi xóa.
+2. **Bấm đúp `CAI_DAT.cmd`** và làm theo chữ trên màn hình:
+   - Tự cài Python và Claude Code nếu máy chưa có. Không cần quyền admin, không cần PowerShell.
+   - Lần đầu mất khoảng 10–30 phút. Cứ để cửa sổ chạy.
+   - Khi được hỏi, đăng nhập tài khoản Claude trên trình duyệt.
+   - **Câu hỏi "token dài hạn": chọn `Y`.** Đăng nhập thường tự hết hạn sau vài ngày; không có token thì sau vài ngày sẽ không còn biên bản tự động.
+   - Có thể chọn ghi thử 60 giây để kiểm tra.
+3. **Xong.** Từ nay cứ họp Teams (app desktop) bình thường:
+   - Không cần mở hay bật gì, kể cả sau khi khởi động lại máy.
+   - Vài phút sau khi rời họp sẽ hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"**
+   - Trên Desktop có lối tắt **"Biên bản cuộc họp"** (mở thư mục biên bản) và **"Kiểm tra ghi âm cuộc họp"** (khi nghi có lỗi: chụp màn hình cửa sổ này gửi người hỗ trợ).
+
+Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được giữ lại.
+
+> Hãy báo cho người tham dự biết cuộc họp đang được ghi âm.
+
+---
+
 ## Chức năng
 
 | Chức năng | Mô tả |
@@ -128,7 +148,7 @@ claude
 echo Tra loi dung mot tu: OK | claude -p --output-format text
 ```
 
-**Để chạy nền lâu dài** (phiên đăng nhập thường chỉ vài ngày), tạo token dài hạn rồi lưu vào biến môi trường:
+**Bắt buộc để chạy tự động lâu dài:** Claude Code tự cảnh báo *"this sign-in ends between … use claude setup-token for unattended jobs"*, tức đăng nhập thường hết hạn sau vài ngày. `CAI_DAT.cmd` có bước tạo token. Làm tay thì tạo token dài hạn rồi lưu vào biến môi trường:
 
 ```
 claude setup-token
@@ -155,14 +175,17 @@ scripts\install.cmd
 ```
 
 Installer sẽ:
-1. Tìm Python (`py -3.12`, `py -3`, rồi `python`), tạo `.venv`, cài thư viện đã khóa phiên bản.
-2. Tự phát hiện GPU NVIDIA (`nvidia-smi`) và cài thêm thư viện CUDA. Máy chỉ có CPU thì đặt `model = large-v3-turbo`.
-3. Tạo `settings.ini` từ `settings.example.ini`.
-4. Tải model Whisper một lần (~3 GB, lưu ở `%USERPROFILE%\.cache\huggingface\`).
-5. Kiểm tra Claude Code CLI.
-6. **Đăng ký tự khởi động** và chạy luôn (xem [Tự khởi động](#tự-khởi-động-và-tự-hồi-phục)).
+1. Tìm Python (`py -3.12`, `py -3`, `python`, bản cài riêng người dùng). **Không có thì tự tải và cài Python 3.12 cho riêng người dùng** từ python.org (không cần admin).
+2. Tạo `.venv`, cài thư viện đã khóa phiên bản.
+3. Tự phát hiện GPU NVIDIA (`nvidia-smi`) và cài thêm thư viện CUDA. Máy chỉ có CPU thì đặt `model = large-v3-turbo`.
+4. Tạo `settings.ini` từ `settings.example.ini`.
+5. Tải model Whisper một lần (~3 GB, lưu ở `%USERPROFILE%\.cache\huggingface\`).
+6. **Claude Code:** chưa có thì cài bằng bộ cài chính thức `claude.ai/install.cmd`; chưa đăng nhập thì mở cửa sổ đăng nhập.
+7. **Đăng ký tự khởi động** và chạy luôn (xem [Tự khởi động](#tự-khởi-động-và-tự-hồi-phục)).
 
-Tùy chọn: `scripts\install.cmd --cpu` / `--gpu` (ép chế độ), `--chunk-min 10`, `--no-task` (không tự khởi động), `--skip-model`.
+`CAI_DAT.cmd` chạy đúng installer này, rồi thêm: lối tắt Desktop, bước tạo token dài hạn, ghi thử 60 giây.
+
+Tùy chọn: `scripts\install.cmd --cpu` / `--gpu` (ép chế độ), `--chunk-min 10`, `--no-task` (không tự khởi động), `--skip-model`, `--no-claude`.
 
 Kiểm tra sau khi cài:
 
@@ -287,6 +310,7 @@ Mở `settings.ini` trong thư mục cài bằng Notepad, sửa, rồi chạy `s
 | `model` | `large-v3` | `MR_MODEL` | `large-v3-turbo` cho máy chỉ có CPU |
 | `language` | `vi` | `MR_LANG` | Ngôn ngữ chép lời (`en`, `ja`...) |
 | `audio_keep_days` | `7` | `MR_AUDIO_KEEP_DAYS` | Giữ audio cuộc họp thành công bao nhiêu ngày. `0` = xóa ngay, `-1` = giữ mãi. Cuộc họp lỗi luôn giữ audio |
+| `notify` | `1` | `MR_NOTIFY` | Hiện thông báo "Biên bản đã sẵn sàng. Mở ngay?" (hoặc báo lỗi Claude) khi xong một cuộc họp |
 | `out_dir` | `%USERPROFILE%\Documents\MeetingNotes` | `MR_OUT_DIR` | Nơi chứa file HTML |
 | `home` | thư mục cài | `MR_HOME` | Nơi chứa `data\` và `logs\` |
 
@@ -355,6 +379,8 @@ Gỡ tự khởi động (task và khóa Run), dừng tiến trình, xóa `.venv
 ## Cấu trúc repo
 
 ```
+CAI_DAT.cmd              # bấm đúp để cài (người không biết code)
+GO_CAI_DAT.cmd           # bấm đúp để gỡ
 meeting_recorder.py      # logic chính: phát hiện họp, ghi chunk, tạm dừng/ghi tiếp, worker, recap, html, supervisor
 setup_tool.py            # tự khởi động (schtasks XML / khóa Run), start/stop, status, settings (chỉ dùng stdlib)
 settings.example.ini     # mẫu cấu hình (installer copy thành settings.ini)
