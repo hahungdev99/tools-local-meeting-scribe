@@ -1126,7 +1126,16 @@ def test(seconds):
     recording; the recap starts only after recording stops and every chunk is done."""
     threading.Thread(target=worker_loop, daemon=True, name="worker").start()
     print(f"Recording {seconds}s (chunk = {CHUNK_SEC}s) ... speak or play audio")
-    s = Session(on_chunk=enqueue_chunk)
+    try:
+        s = Session(on_chunk=enqueue_chunk)
+    except RuntimeError as e:
+        log.error("test: %s", e)
+        print(f"\nERROR: {e}.\n"
+              "Security software (e.g. Kaspersky) blocks Python from opening the microphone/speakers\n"
+              "when it is started from a .cmd/.bat file. The background recorder (Task Scheduler) is\n"
+              "not affected. To test exactly like the background mode run:  scripts\\selftest.cmd\n"
+              "Permanent fix: ask IT to allow .venv\\Scripts\\python.exe and pythonw.exe.")
+        sys.exit(2)
     _recording.set(); s.start()
     t_end = time.time() + seconds
     while time.time() < t_end:

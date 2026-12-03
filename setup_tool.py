@@ -7,6 +7,7 @@ even on machines where IT blocks PowerShell.
   python setup_tool.py unregister                 # remove autostart
   python setup_tool.py start | stop | restart
   python setup_tool.py status                     # health check + latest meetings + log tail
+  python setup_tool.py selftest [SECONDS] [CHUNK] # record like the background mode, report result
   python setup_tool.py set KEY VALUE              # edit settings.ini (e.g. set chunk_min 10)
   python setup_tool.py uninstall [--remove-data] [--remove-model]
 """
@@ -63,12 +64,12 @@ def base_dir():
 
 # ---------------- launch command ----------------
 
-def launch_args():
-    """pythonw arguments for the background process. Launched via `-c runpy` because
-    some endpoint security products block audio devices for `python script.py`."""
+def launch_args(argv=("meeting_recorder.py", "--supervise")):
+    """pythonw arguments for the background process (same launch as the original guide:
+    `python -c runpy...`, started directly by Task Scheduler, not from a batch file)."""
     if "'" in SCRIPT or '"' in SCRIPT:
         sys.exit(f"ERROR: install path must not contain quotes: {ROOT}")
-    code = ("import sys,runpy; sys.argv=['meeting_recorder.py','--supervise']; "
+    code = (f"import sys,runpy; sys.argv={list(argv)!r}; "
             f"runpy.run_path(r'{SCRIPT}', run_name='__main__')")
     return f'-c "{code}"'
 
@@ -78,10 +79,17 @@ def current_user():
     return f"{dom}\\{user}" if dom else user
 
 
-def task_xml():
+def task_xml(arguments=None, triggers=True):
     start = (datetime.datetime.now() + datetime.timedelta(minutes=1)).replace(microsecond=0).isoformat()
     user = escape(current_user())
-    return f"""<?xml version="1.0" encoding="UTF-16"?>
+    xml = _TASK_XML.format(start=start, user=user, cmd=escape(VENV_PYW),
+                           args=escape(arguments or launch_args()), wd=escape(ROOT))
+    if not triggers:  # on-demand only (selftest)
+        xml = xml[:xml.index("  <Triggers>")] + "  <Triggers />\n" + xml[xml.index("  <Principals>"):]
+    return xml
+
+
+_TASK_XML = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Tu ghi am + chep loi cuoc hop Teams (local Whisper) + Claude recap</Description>
@@ -132,9 +140,9 @@ def task_xml():
   </Settings>
   <Actions Context="Author">
     <Exec>
-      <Command>{escape(VENV_PYW)}</Command>
-      <Arguments>{escape(launch_args())}</Arguments>
-      <WorkingDirectory>{escape(ROOT)}</WorkingDirectory>
+      <Command>{cmd}</Command>
+      <Arguments>{args}</Arguments>
+      <WorkingDirectory>{wd}</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>
@@ -188,6 +196,67 @@ def register():
         set_run_key(True)
         print(r"OK: fallback autostart in HKCU\...\Run (starts at logon; the supervisor restarts the watcher)")
     start()
+
+
+def selftest(seconds=30, chunk_min=None):
+    """Record `seconds` exactly like the background mode (pythonw started by Task
+    Scheduler, not from a batch file), then report device access and the result."""
+    import time
+    if not os.path.exists(VENV_PYW):
+        sys.exit(f"ERROR: {VENV_PYW} not found - run scripts\\install.cmd first")
+    name = TASK + " SelfTest"
+    argv = ["meeting_recorder.py", "--test", str(seconds)]
+    if chunk_min:
+        argv += ["--chunk-min", str(chunk_min)]
+    xml_path = os.path.join(tempfile.gettempdir(), "teams_meeting_recorder_selftest.xml")
+    with open(xml_path, "w", encoding="utf-16") as f:
+        f.write(task_xml(launch_args(argv), triggers=False))
+    rc, out = _run(["schtasks", "/Create", "/TN", name, "/XML", xml_path, "/F"])
+    os.remove(xml_path)
+    if rc != 0:
+        sys.exit(f"ERROR: could not create the self-test task: {out.strip()}")
+    data = os.path.join(base_dir(), "data")
+    before = set(glob.glob(os.path.join(data, "*", "*", "*", "*")))
+    print(f"Self-test: recording {seconds}s in background mode - speak or play audio now ...")
+    _run(["schtasks", "/Run", "/TN", name])
+    t_start = time.time()
+    deadline = t_start + seconds + 900
+    sess, m = None, {}
+    try:
+        while time.time() < deadline:
+            time.sleep(5)
+            new = sorted(set(glob.glob(os.path.join(data, "*", "*", "*", "*"))) - before)
+            if new:
+                sess = new[-1]
+                try:
+                    with open(os.path.join(sess, "session.json"), encoding="utf-8") as f:
+                        m = json.load(f)
+                except (OSError, ValueError):
+                    m = {}
+                if m.get("status") in ("done", "partial", "recap_failed"):
+                    break
+            elif time.time() > t_start + 90:  # no session folder: devices could not be opened
+                break
+    finally:
+        _run(["schtasks", "/Delete", "/TN", name, "/F"])
+    if not sess:
+        print("FAIL: no recording was created - the recorder could not open the microphone/speakers.")
+        print("      See today's log (scripts\\status.cmd). Ask IT to allow .venv\\Scripts\\pythonw.exe.")
+        return 1
+    log_txt = open(os.path.join(sess, "session.log"), encoding="utf-8", errors="replace").read()
+    tracks = [k for k in ("speaker", "mic") if glob.glob(os.path.join(sess, f"chunk_*_{k}.*"))]
+    print(f"Tracks recorded : {', '.join(tracks) or 'none'}")
+    if "open failed" in log_txt:
+        print("WARNING: some device could not be opened:")
+        for line in log_txt.splitlines():
+            if "open failed" in line:
+                print("   " + line)
+    print(f"Status          : {m.get('status')}  ({m.get('segments', 0)} segments)")
+    print(f"HTML            : {m.get('html')}")
+    print(f"Data            : {sess}")
+    ok = bool(tracks) and m.get("status") in ("done", "partial", "recap_failed")
+    print("SELF-TEST " + ("PASSED" if ok else "FAILED"))
+    return 0 if ok else 1
 
 
 def unregister():
@@ -348,6 +417,9 @@ def main(argv):
         stop(); start()
     elif cmd == "status":
         status()
+    elif cmd == "selftest":
+        secs = int(argv[2]) if len(argv) > 2 else 30
+        sys.exit(selftest(secs, argv[3] if len(argv) > 3 else None))
     elif cmd == "set" and len(argv) >= 4:
         set_setting(argv[2], argv[3])
     elif cmd == "ensure-settings":
