@@ -12,8 +12,9 @@ Không cần bot vào phòng họp, không cần là host, âm thanh không rờ
 | Chức năng | Mô tả |
 |---|---|
 | Tự phát hiện cuộc họp | Mỗi 3 giây hỏi Windows Core Audio xem Teams có đang mở luồng loa/mic không (kể cả khi bạn tắt mic). Có ~6 giây là bắt đầu ghi |
-| Ghi âm 2 luồng, cắt mỗi 10 phút | **Loa** (= "Người khác") và **mic** (= "Tôi") được ghi thành các file WAV 10 phút. File được xoay vòng giữa hai lần đọc buffer nên **không mất âm thanh giữa 2 file** |
-| Chép lời ngay trong lúc họp | Mỗi khi xong một file 10 phút, một luồng nền đưa nó vào `faster-whisper large-v3` (GPU hoặc CPU). Họp xong chỉ còn đoạn cuối cần chép, biên bản ra sau vài phút dù họp 2 tiếng |
+| Ghi âm 2 luồng, cắt theo phút | **Loa** (= "Người khác") và **mic** (= "Tôi") được ghi thành các file WAV dài N phút (tham số `--chunk-min` / `-ChunkMin` / `MR_CHUNK_MIN`; **hiện để 2 phút để test**, dùng thật nên 10–20 phút). File được xoay vòng giữa hai lần đọc buffer nên **không mất âm thanh giữa 2 file** |
+| Chép lời song song với ghi âm | Một bên ghi, một bên chép: mỗi khi xong một file, luồng nền đưa nó vào `faster-whisper large-v3` (GPU hoặc CPU) trong khi vẫn ghi tiếp. Họp xong chỉ còn đoạn cuối cần chép, biên bản ra sau vài phút dù họp 2 tiếng |
+| Claude chỉ tóm tắt khi họp **thật sự** kết thúc | Xem mục [Khi nào Claude được tóm tắt](#khi-nào-claude-được-tóm-tắt) |
 | Chịu lỗi | Một đoạn lỗi Whisper chỉ mất đoạn đó (tự thử lại tối đa 3 lần), các đoạn khác vẫn có. Script chết hoặc máy khởi động lại giữa cuộc họp → lần chạy sau **tự xử lý tiếp** phần đã ghi |
 | Biên bản tự động | Gọi `claude -p` (Claude Code CLI) viết biên bản: tóm tắt, ý chính, quyết định, action items, vấn đề mở, độ tin cậy |
 | **Một file HTML** cho người đọc | `Documents\MeetingNotes\YYYY\MM\DD\Recap_*.html`: biên bản + transcript gốc (thu gọn) + link tới thư mục dữ liệu. Claude lỗi thì HTML vẫn có transcript kèm cảnh báo |
@@ -41,6 +42,16 @@ Ghi âm loa + mic ──► chunk_001 (10') ──► chunk_002 (10') ──► 
 Chép đoạn cuối + gộp mọi đoạn ──► transcript.md ──► claude -p ──► Recap_*.html
 ```
 
+### Khi nào Claude được tóm tắt
+
+Cuộc họp dài thì file cứ sinh ra liên tục, nhưng **mỗi file chỉ được chép lời, không bao giờ kích hoạt Claude**. Claude chỉ chạy khi đủ cả 3 điều kiện:
+
+1. **Cuộc họp đã kết thúc:** Teams nhả hết luồng loa/mic **liên tục ≥ 30 giây** (`STOP_AFTER_POLLS`). Lúc đó việc ghi dừng, file cuối được đóng, và **lúc này mới** xếp việc "tổng hợp" vào hàng đợi. Trong cuộc họp, luồng loa của Teams luôn mở kể cả khi mọi người im lặng hay bạn tắt mic, nên im lặng không bị hiểu nhầm là đã hết họp.
+2. **Mọi đoạn đã chép lời xong:** hàng đợi chỉ có một worker chạy lần lượt, việc "tổng hợp" luôn nằm sau mọi đoạn của cuộc họp đó. Trước khi gọi Claude, bước tổng hợp còn kiểm tra lại và tự chép nốt đoạn cuối cùng cùng mọi đoạn còn thiếu.
+3. Log ghi rõ từng mốc: `chunk_00X closed -> transcription queued` → `meeting ended -> finalize queued` → `all N chunk files processed -> Claude recap` → `finalized`.
+
+Trường hợp đặc biệt: nếu Teams mất kết nối và nhả âm thanh > 30 giây rồi bạn vào lại, phần trước và phần sau sẽ thành **2 biên bản riêng** (không mất nội dung, chỉ bị tách).
+
 ### Bạn sẽ thấy gì
 
 ```
@@ -53,7 +64,7 @@ Documents\MeetingNotes\                      ← CHỈ có file .html để mở
   2026\12\03\2026-12-03_150312\
     session.json            trạng thái: done / partial / recap_failed, đường dẫn html...
     session.log             log riêng của cuộc họp này
-    chunk_001_speaker.wav   chunk_001_mic.wav      audio 10 phút đầu
+    chunk_001_speaker.wav   chunk_001_mic.wav      audio đoạn đầu (N phút)
     chunk_001_speaker.json  chunk_001_mic.json     kết quả chép lời của đoạn đó
     chunk_002_*.wav / .json ...
     chunk_003_mic.err       (nếu có) lỗi chép lời + số lần đã thử
@@ -148,15 +159,21 @@ setx MR_MODEL large-v3-turbo
 
 (mở PowerShell mới để biến có hiệu lực).
 
-### 4. Test thủ công (ghi 20 giây)
+### 4. Test thủ công
 
-Phát một video có tiếng nói hoặc tự nói vào mic, rồi chạy:
+Phát một video có tiếng nói hoặc tự nói vào mic. Test nhanh 20 giây:
 
 ```powershell
 .\scripts\test_record.ps1 -Seconds 20
 ```
 
-Lệnh in ra đường dẫn file HTML và thư mục dữ liệu.
+Test luồng song song: ghi 5 phút, cắt mỗi 2 phút, sẽ ra 3 đoạn. Hai đoạn đầu được chép lời **ngay trong lúc đang ghi**, Claude chỉ chạy sau khi hết 5 phút:
+
+```powershell
+.\scripts\test_record.ps1 -Seconds 300 -ChunkMin 2
+```
+
+Lệnh in tiến độ (số đoạn đã chép lời) mỗi 5 giây, cuối cùng in trạng thái, đường dẫn file HTML và thư mục dữ liệu.
 
 ### 5. Test với cuộc họp thật
 
@@ -173,13 +190,17 @@ Nếu không có file, xem trạng thái và log:
 Log một lần chạy thành công (`logs\YYYY\MM\recorder_YYYY-MM-DD.log`):
 
 ```
-INFO watcher started (model=large-v3, lang=vi, chunk=600s, ...)
-INFO [2026-12-03_150312] recording: out=Speakers (...) | mic=Microphone Array (...) | chunk=600s
+INFO watcher started (model=large-v3, lang=vi, chunk=120s, ...)
+INFO [2026-12-03_150312] recording: out=Speakers (...) | mic=Microphone Array (...) | chunk=120s
 INFO [2026-12-03_150312] meeting detected -> recording
+INFO [2026-12-03_150312] chunk_001_speaker.wav closed -> transcription queued (queue=1)
+INFO [2026-12-03_150312] chunk_001_mic.wav closed -> transcription queued (queue=2)
 INFO whisper large-v3 on CUDA
-INFO [2026-12-03_150312] chunk_001_speaker.wav: 41 segs (600s audio, 48s)
-INFO [2026-12-03_150312] chunk_001_mic.wav: 17 segs (600s audio, 39s)
+INFO [2026-12-03_150312] chunk_001_speaker.wav: 9 segs (120s audio, 14s)
+INFO [2026-12-03_150312] chunk_001_mic.wav: 4 segs (120s audio, 11s)
+...
 INFO [2026-12-03_150312] meeting ended (1520s) -> finalize queued
+INFO [2026-12-03_150312] all 26 chunk files processed (0 failed) -> Claude recap
 INFO [2026-12-03_150312] finalized: status=done, 96 segs, html=...\Recap_2026-12-03_1503.html
 INFO whisper model released
 ```
@@ -208,9 +229,10 @@ Sau khi cài, **không cần làm gì**: cứ họp bằng Teams desktop, file H
 | Việc | Lệnh |
 |---|---|
 | Xem trạng thái (task, tiến trình, 5 cuộc họp gần nhất, log hôm nay) | `.\scripts\status.ps1` |
-| Ghi thử N giây | `.\scripts\test_record.ps1 -Seconds 20` |
+| Ghi thử N giây (tùy chọn số phút cắt) | `.\scripts\test_record.ps1 -Seconds 300 -ChunkMin 2` |
 | Xử lý lại một cuộc họp (thử lại đoạn lỗi, viết lại biên bản) | `.\scripts\reprocess.ps1 ".\data\2026\12\03\2026-12-03_150312"` |
 | Khởi động lại sau khi sửa cấu hình | `.\scripts\restart.ps1` |
+| Đổi số phút cắt cho chạy nền (ví dụ sau khi test xong 2 phút) | `.\scripts\register_task.ps1 -ChunkMin 10` |
 | Đăng ký lại Scheduled Task (sau khi đổi thư mục cài) | `.\scripts\register_task.ps1` |
 
 CLI của script (`python meeting_recorder.py ...`):
@@ -221,6 +243,7 @@ meeting_recorder.py --test 20       # ghi 20 giây ngay rồi xử lý
 meeting_recorder.py --download      # tải model Whisper một lần
 meeting_recorder.py --process DIR   # xử lý lại một thư mục cuộc họp trong data\
 meeting_recorder.py --recap X.md    # tạo biên bản cho một transcript .md bất kỳ
+# mọi chế độ đều nhận thêm:  --chunk-min N   (số phút mỗi file, ví dụ 2, 10, 20)
 ```
 
 ### Trạng thái một cuộc họp (`session.json` → `status`)
@@ -242,7 +265,7 @@ meeting_recorder.py --recap X.md    # tạo biên bản cho một transcript .md
 |---|---|---|
 | `MR_OUT_DIR` | `%USERPROFILE%\Documents\MeetingNotes` | Nơi chứa file HTML (tự chia `YYYY\MM\DD`) |
 | `MR_HOME` | thư mục cài (repo) | Nơi chứa `data\` và `logs\` |
-| `MR_CHUNK_MIN` | `10` | Độ dài mỗi file ghi âm (phút, tối thiểu 1) |
+| `MR_CHUNK_MIN` | `2` (đang test) | Độ dài mỗi file ghi âm (phút, tối thiểu 0,5). Thứ tự ưu tiên: tham số `--chunk-min` > biến `MR_CHUNK_MIN` > `DEFAULT_CHUNK_MIN` trong code. Dùng thật nên 10–20 |
 | `MR_AUDIO_KEEP_DAYS` | `7` | Giữ audio của cuộc họp thành công bao nhiêu ngày. `0` = xóa ngay, `-1` = giữ mãi. Cuộc họp lỗi luôn giữ audio |
 | `MR_LANG` | `vi` | Ngôn ngữ chép lời (`en`, `ja`...) |
 | `MR_MODEL` | `large-v3` | `large-v3-turbo` cho máy chỉ có CPU |
@@ -293,7 +316,7 @@ Bắt đầu bằng `.\scripts\status.ps1`, rồi mở `session.log` trong thư 
 **Kỹ thuật**
 - Chỉ nhận diện **app Teams desktop**. Teams web, Zoom, Google Meet chưa được hỗ trợ.
 - "Tôi" / "Người khác" chỉ tách theo nguồn (mic hay loa), **không tách được từng người** trong nhóm "Người khác".
-- Ở ranh giới giữa 2 file 10 phút, một từ đang nói dở có thể bị Whisper nghe sai (âm thanh không mất, chỉ bị cắt đôi).
+- Ở ranh giới giữa 2 file, một từ đang nói dở có thể bị Whisper nghe sai (âm thanh không mất, chỉ bị cắt đôi).
 - Dùng **loa/mic mặc định của Windows tại thời điểm bắt đầu họp**. Cắm/rút tai nghe giữa chừng có thể mất một luồng.
 - Máy ngủ giữa cuộc họp thì mất phần ghi trong lúc ngủ.
 - Chép lời chạy trong lúc họp: trên GPU gần như không ảnh hưởng; trên CPU, Whisper dùng một nửa số nhân để chừa chỗ cho Teams và có thể chậm hơn thời lượng họp (phần còn lại xử lý tiếp sau khi họp).

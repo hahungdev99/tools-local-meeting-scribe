@@ -20,7 +20,9 @@ Windows-only tool that auto-records Microsoft Teams (desktop app) meetings, tran
 ## Conventions / constraints
 - Always launch Python via `python -c "runpy.run_path(...)"`, not `python script.py`: Kaspersky blocks audio devices for script-path launches.
 - `av` must stay pinned at 18.1.1 (PyAV 19 breaks faster-whisper 1.2.1). Versions in `requirements*.txt` are the tested set.
-- Env config: `MR_HOME`, `MR_OUT_DIR`, `MR_LANG` (vi), `MR_MODEL` (large-v3), `MR_CHUNK_MIN` (10, min 1), `MR_AUDIO_KEEP_DAYS` (7; 0 delete on success; -1 keep). `HF_HUB_OFFLINE=1` except with `--download`.
+- Chunk length: `--chunk-min N` CLI (any mode; stripped in `main`) > `MR_CHUNK_MIN` > `DEFAULT_CHUNK_MIN` (currently 2 for the user's test; planned 10–20 after). Scripts expose `-ChunkMin` (test_record, register_task, install).
+- Recap only after real meeting end: chunk rotation enqueues transcription only; `finalize` is enqueued only on stop (Teams audio released ≥ STOP_AFTER_POLLS) and runs after all chunk jobs (single FIFO worker). `finalize_session` refuses a session without `ended` whose audio was written < 60s ago.
+- Env config: `MR_HOME`, `MR_OUT_DIR`, `MR_LANG` (vi), `MR_MODEL` (large-v3), `MR_AUDIO_KEEP_DAYS` (7; 0 delete on success; -1 keep). `HF_HUB_OFFLINE=1` except with `--download`.
 - Audio of failed/partial sessions is never auto-deleted.
 - Single instance enforced by mutex `Global\TeamsMeetingRecorder`.
 - Keep PowerShell scripts ASCII-only (Windows PowerShell 5.1 misreads UTF-8 without BOM).

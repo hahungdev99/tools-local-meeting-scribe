@@ -19,6 +19,7 @@ Usage:
   python  meeting_recorder.py --process DIR   # (re)process a session folder:
                                               #   retry failed chunks + recap + html
   python  meeting_recorder.py --recap X.md    # recap for a standalone transcript
+  Any mode accepts  --chunk-min N  (chunk length in minutes, e.g. 2, 10, 20).
 
 Configuration: edit the block below, or set environment variables
 (MR_HOME, MR_OUT_DIR, MR_LANG, MR_MODEL, MR_CHUNK_MIN, MR_AUDIO_KEEP_DAYS).
@@ -38,7 +39,21 @@ DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session
 LOG_DIR = os.path.join(BASE_DIR, "logs")    # daily app logs
 LANGUAGE = os.environ.get("MR_LANG", "vi")
 MODEL = os.environ.get("MR_MODEL", "large-v3")             # "large-v3-turbo" for CPU-only machines
-CHUNK_SEC = max(60, int(float(os.environ.get("MR_CHUNK_MIN", "10")) * 60))
+DEFAULT_CHUNK_MIN = 2      # TESTING value. Switch to 10 (or 20) once the 2-min test looks good.
+
+
+def _cli_option(name):
+    """Value of `--name VALUE` in sys.argv, or None."""
+    if name in sys.argv:
+        i = sys.argv.index(name)
+        if i + 1 < len(sys.argv):
+            return sys.argv[i + 1]
+    return None
+
+
+# chunk length: --chunk-min N  >  env MR_CHUNK_MIN  >  DEFAULT_CHUNK_MIN  (minutes, >= 0.5)
+CHUNK_MIN = float(_cli_option("--chunk-min") or os.environ.get("MR_CHUNK_MIN") or DEFAULT_CHUNK_MIN)
+CHUNK_SEC = max(30, int(CHUNK_MIN * 60))
 AUDIO_KEEP_DAYS = int(os.environ.get("MR_AUDIO_KEEP_DAYS", "7"))  # -1 = forever, 0 = delete when done
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
@@ -424,7 +439,9 @@ class Session:
         for t in self.tracks:
             t.stop()
         for t in self.tracks:
-            t.join(timeout=5)
+            t.join(timeout=15)
+            if t.is_alive():
+                slog(self.dir, logging.WARNING, "track %s did not stop within 15s", t.name_)
         if self.keeper:
             self.keeper.stop(); self.keeper.join(timeout=5)
         self.pa.terminate()
@@ -701,8 +718,11 @@ def finalize_session(sess_dir, force=False):
                else datetime.datetime.fromtimestamp(os.path.getctime(sess_dir)))
     wavs = chunk_wavs(sess_dir)
     if "ended" not in m:  # process died while recording: use the last audio write
-        last = max((os.path.getmtime(p) for p in wavs), default=time.time())
-        ended = datetime.datetime.fromtimestamp(last)
+        last = max((os.path.getmtime(p) for p in wavs), default=0)
+        if time.time() - last < 60:  # audio still being written = meeting in progress
+            slog(sess_dir, logging.WARNING, "finalize refused: session is still recording")
+            return None
+        ended = datetime.datetime.fromtimestamp(last or os.path.getmtime(mp))
         m.update(ended=iso(ended), duration=round((ended - started).total_seconds()), recovered=True)
         slog(sess_dir, logging.WARNING, "recovering session interrupted while recording")
     ended = datetime.datetime.fromisoformat(m["ended"])
@@ -742,6 +762,8 @@ def finalize_session(sess_dir, force=False):
     with open(os.path.join(sess_dir, "transcript.md"), "w", encoding="utf-8") as f:
         f.write(transcript)
 
+    slog(sess_dir, logging.INFO, "all %d chunk files processed (%d failed) -> Claude recap",
+         len(wavs), len(failed))
     recap = make_recap(transcript, when) if merged else None
     warnings = []
     if merged and recap is None:
@@ -821,10 +843,15 @@ def free_model_if_idle():
 
 
 def enqueue_chunk(sess_dir, wav):
+    """Called by a TrackWriter when it rotates: transcribe this chunk only (never recap)."""
     _jobs.put(("chunk", sess_dir, wav))
+    slog(sess_dir, logging.INFO, "%s closed -> transcription queued (queue=%d)",
+         os.path.basename(wav), _jobs.qsize())
 
 
 def worker_loop():
+    """Single worker, FIFO: a session's 'finalize' job is queued only after the meeting
+    has ended, so it always runs after every chunk job of that meeting."""
     while True:
         kind, sess_dir, arg = _jobs.get()
         try:
@@ -834,6 +861,8 @@ def worker_loop():
                 finalize_session(sess_dir)
         except Exception:
             log.exception("worker job %s failed for %s", kind, sess_dir)
+        finally:
+            _jobs.task_done()
         free_model_if_idle()
 
 
@@ -901,11 +930,23 @@ def watch():
 
 
 def test(seconds):
-    print(f"Recording {seconds}s ... speak or play audio")
-    s = Session(); s.start(); time.sleep(seconds); s.stop()
-    print("Transcribing ...")
-    html_path = finalize_session(s.dir)
-    print("HTML:", html_path)
+    """Same pipeline as a real meeting: chunks are transcribed by the worker while
+    recording; the recap starts only after recording stops and every chunk is done."""
+    threading.Thread(target=worker_loop, daemon=True, name="worker").start()
+    print(f"Recording {seconds}s (chunk = {CHUNK_SEC}s) ... speak or play audio")
+    s = Session(on_chunk=enqueue_chunk)
+    _recording.set(); s.start()
+    t_end = time.time() + seconds
+    while time.time() < t_end:
+        time.sleep(min(5, max(0, t_end - time.time())))
+        done = len(glob.glob(os.path.join(s.dir, "chunk_*.json")))
+        print(f"  {int(t_end - time.time()):>5}s left | chunks transcribed so far: {done}")
+    s.stop(); _recording.clear()
+    print("Meeting ended -> finishing the last chunk, then Claude recap ...")
+    _jobs.put(("finalize", s.dir, None))
+    _jobs.join()
+    m = read_json(manifest_path(s.dir), {})
+    print("Status:", m.get("status"), "| HTML:", m.get("html"))
     print("Data:", s.dir)
 
 
@@ -924,6 +965,10 @@ def recap_standalone(md_path):
 
 
 def main(argv):
+    argv = list(argv)
+    if "--chunk-min" in argv:  # already applied to CHUNK_SEC at import time
+        i = argv.index("--chunk-min")
+        del argv[i:i + 2]
     if len(argv) >= 3 and argv[1] == "--test":
         test(int(argv[2]))
     elif len(argv) >= 3 and argv[1] in ("--process", "--recap"):

@@ -16,6 +16,7 @@ param(
     [switch]$Cpu,
     [switch]$SkipModel,
     [switch]$RegisterTask,
+    [double]$ChunkMin = 0,
     [string]$Python = "python"
 )
 $ErrorActionPreference = "Stop"
@@ -73,7 +74,7 @@ if (Get-Command claude -ErrorAction SilentlyContinue) {
 
 # 6. Scheduled task
 if ($RegisterTask) {
-    & (Join-Path $PSScriptRoot "register_task.ps1")
+    & (Join-Path $PSScriptRoot "register_task.ps1") -ChunkMin $ChunkMin
 }
 
 Write-Host "Done. Quick test: .\scripts\test_record.ps1 -Seconds 20   Status: .\scripts\status.ps1" -ForegroundColor Green
