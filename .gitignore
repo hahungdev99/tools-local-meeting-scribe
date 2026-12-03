@@ -1,0 +1,14 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Runtime data (never commit recordings or logs)
+audio/
+*.wav
+recorder.log
+*.log
+
+# Local tooling
+.memsearch/
+.claude/settings.local.json
