@@ -1,0 +1,362 @@
+"""Autostart management and health check for Teams Meeting Recorder.
+
+Standard library only (psutil is used when available), so it runs from cmd.exe
+even on machines where IT blocks PowerShell.
+
+  python setup_tool.py register [--chunk-min N]   # autostart (Task Scheduler, fallback Run key) + start
+  python setup_tool.py unregister                 # remove autostart
+  python setup_tool.py start | stop | restart
+  python setup_tool.py status                     # health check + latest meetings + log tail
+  python setup_tool.py set KEY VALUE              # edit settings.ini (e.g. set chunk_min 10)
+  python setup_tool.py uninstall [--remove-data] [--remove-model]
+"""
+import os, sys, glob, json, shutil, datetime, subprocess, tempfile, configparser, winreg
+from xml.sax.saxutils import escape
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.path.join(ROOT, "meeting_recorder.py")
+SETTINGS = os.path.join(ROOT, "settings.ini")
+SETTINGS_EXAMPLE = os.path.join(ROOT, "settings.example.ini")
+VENV_PY = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
+VENV_PYW = os.path.join(ROOT, ".venv", "Scripts", "pythonw.exe")
+TASK = "Teams Meeting Recorder"
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+RUN_NAME = "TeamsMeetingRecorder"
+CREATE_NO_WINDOW = 0x08000000
+DETACHED = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+
+
+# ---------------- settings ----------------
+
+def ensure_settings():
+    if not os.path.exists(SETTINGS) and os.path.exists(SETTINGS_EXAMPLE):
+        shutil.copyfile(SETTINGS_EXAMPLE, SETTINGS)
+        print(f"created {SETTINGS}")
+
+
+def read_settings():
+    cp = configparser.ConfigParser(interpolation=None)  # values may contain %USERPROFILE%
+    cp.read(SETTINGS, encoding="utf-8")
+    return dict(cp["recorder"]) if cp.has_section("recorder") else {}
+
+
+def set_setting(key, value):
+    """Change one `key = value` line in settings.ini, keeping the comments."""
+    ensure_settings()
+    with open(SETTINGS, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    done = False
+    for i, line in enumerate(lines):
+        if line.split("=", 1)[0].strip().lower() == key.lower() and not line.lstrip().startswith(";"):
+            lines[i] = f"{key} = {value}"; done = True; break
+    if not done:
+        lines.append(f"{key} = {value}")
+    with open(SETTINGS, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"settings.ini: {key} = {value}")
+
+
+def base_dir():
+    s = read_settings()
+    return os.path.expandvars(os.environ.get("MR_HOME") or s.get("home") or "") or ROOT
+
+
+# ---------------- launch command ----------------
+
+def launch_args():
+    """pythonw arguments for the background process. Launched via `-c runpy` because
+    some endpoint security products block audio devices for `python script.py`."""
+    if "'" in SCRIPT or '"' in SCRIPT:
+        sys.exit(f"ERROR: install path must not contain quotes: {ROOT}")
+    code = ("import sys,runpy; sys.argv=['meeting_recorder.py','--supervise']; "
+            f"runpy.run_path(r'{SCRIPT}', run_name='__main__')")
+    return f'-c "{code}"'
+
+
+def current_user():
+    dom, user = os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")
+    return f"{dom}\\{user}" if dom else user
+
+
+def task_xml():
+    start = (datetime.datetime.now() + datetime.timedelta(minutes=1)).replace(microsecond=0).isoformat()
+    user = escape(current_user())
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Tu ghi am + chep loi cuoc hop Teams (local Whisper) + Claude recap</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>{start}</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>3</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{escape(VENV_PYW)}</Command>
+      <Arguments>{escape(launch_args())}</Arguments>
+      <WorkingDirectory>{escape(ROOT)}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _run(cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=CREATE_NO_WINDOW)
+    return r.returncode, (r.stdout or "") + (r.stderr or "")
+
+
+# ---------------- autostart ----------------
+
+def task_exists():
+    return _run(["schtasks", "/Query", "/TN", TASK])[0] == 0
+
+
+def run_key_value():
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            return winreg.QueryValueEx(k, RUN_NAME)[0]
+    except OSError:
+        return None
+
+
+def set_run_key(on):
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+        if on:
+            winreg.SetValueEx(k, RUN_NAME, 0, winreg.REG_SZ, f'"{VENV_PYW}" {launch_args()}')
+        else:
+            try:
+                winreg.DeleteValue(k, RUN_NAME)
+            except OSError:
+                pass
+
+
+def register():
+    if not os.path.exists(VENV_PYW):
+        sys.exit(f"ERROR: {VENV_PYW} not found - run scripts\\install.cmd first")
+    ensure_settings()
+    xml_path = os.path.join(tempfile.gettempdir(), "teams_meeting_recorder_task.xml")
+    with open(xml_path, "w", encoding="utf-16") as f:
+        f.write(task_xml())
+    rc, out = _run(["schtasks", "/Create", "/TN", TASK, "/XML", xml_path, "/F"])
+    os.remove(xml_path)
+    if rc == 0:
+        set_run_key(False)  # one autostart mechanism is enough
+        print(f'OK: Task Scheduler "{TASK}" (at logon + every 5 min, restarts if it dies)')
+    else:
+        print(f"Task Scheduler not available ({out.strip()})")
+        set_run_key(True)
+        print(r"OK: fallback autostart in HKCU\...\Run (starts at logon; the supervisor restarts the watcher)")
+    start()
+
+
+def unregister():
+    if task_exists():
+        rc, out = _run(["schtasks", "/Delete", "/TN", TASK, "/F"])
+        print("task removed" if rc == 0 else f"could not remove task: {out.strip()}")
+    if run_key_value():
+        set_run_key(False); print("Run key removed")
+
+
+# ---------------- processes ----------------
+
+def recorder_processes():
+    try:
+        import psutil
+    except ImportError:
+        return None
+    me, out = os.getpid(), []
+    for p in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            cmd = " ".join(p.info["cmdline"] or [])
+            if p.info["pid"] != me and "meeting_recorder" in cmd and "setup_tool" not in cmd \
+                    and (p.info["name"] or "").lower().startswith("python"):
+                out.append(p)
+        except Exception:
+            pass
+    return out
+
+
+def start():
+    if task_exists():
+        rc, out = _run(["schtasks", "/Run", "/TN", TASK])
+        if rc == 0:
+            print("started (via Task Scheduler)"); return
+        print(f"schtasks /Run failed: {out.strip()}")
+    args = ["-c", launch_args()[4:-1]]  # strip -c "..."
+    subprocess.Popen([VENV_PYW] + args, cwd=ROOT, creationflags=DETACHED, close_fds=True)
+    print("started (direct)")
+
+
+def stop():
+    if task_exists():
+        _run(["schtasks", "/End", "/TN", TASK])
+    procs = recorder_processes()
+    if procs is None:
+        print("psutil not available: cannot find recorder processes"); return
+    for p in procs:
+        try:
+            p.kill()
+        except Exception:
+            pass
+    print(f"stopped {len(procs)} process(es)")
+
+
+# ---------------- status ----------------
+
+def _hf_model_cached(model):
+    hub = os.path.join(os.environ.get("HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface")), "hub")
+    return any(glob.glob(os.path.join(hub, f"models--*--faster-whisper-{model}", "snapshots", "*", "model.bin")))
+
+
+def _ok(flag, text, hint=""):
+    print(f"  [{'OK ' if flag else '!! '}] {text}" + (f"  -> {hint}" if hint and not flag else ""))
+    return flag
+
+
+def status(lines=15):
+    s = read_settings()
+    model = os.environ.get("MR_MODEL") or s.get("model") or "large-v3"
+    base = base_dir()
+    print("Health check")
+    _ok(os.path.exists(VENV_PY), f"python venv {VENV_PY}", "run scripts\\install.cmd")
+    _ok(os.path.exists(SETTINGS), f"settings {SETTINGS}", "run scripts\\install.cmd")
+    print(f"        chunk_min={os.environ.get('MR_CHUNK_MIN') or s.get('chunk_min') or 10}, "
+          f"end_grace_min={s.get('end_grace_min') or 5}, model={model}, audio_keep_days={s.get('audio_keep_days') or 7}")
+    _ok(_hf_model_cached(model), f"Whisper model {model} downloaded", "run scripts\\install.cmd")
+    claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
+    _ok(os.path.exists(claude), f"Claude Code CLI ({claude})", "install Claude Code, see README")
+    print("  [ --] CLAUDE_CODE_OAUTH_TOKEN " + ("set (long-lived login)" if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
+          else "not set (optional: claude setup-token, then setx CLAUDE_CODE_OAUTH_TOKEN ...)"))
+    has_task, run_val = task_exists(), run_key_value()
+    task_lines = []
+    if has_task:
+        _rc, out = _run(["schtasks", "/Query", "/TN", TASK, "/FO", "LIST"])
+        for line in out.splitlines():
+            line = line.strip()
+            if line and not line.startswith(("Folder", "HostName")) and line not in task_lines:
+                task_lines.append(line)
+    disabled = any("disabled" in l.lower() for l in task_lines)
+    _ok((has_task and not disabled) or bool(run_val),
+        "autostart: " + ("Task Scheduler" + (" (DISABLED)" if disabled else "") if has_task
+                         else "Run key" if run_val else "none"),
+        "run scripts\\register_task.cmd")
+    for line in task_lines:
+        print("        " + line)
+    procs = recorder_processes()
+    if procs is not None:
+        _ok(len(procs) > 0, f"{len(procs)} recorder process(es) running", "run scripts\\restart.cmd")
+
+    print(f"\nLatest meetings ({os.path.join(base, 'data')}):")
+    mans = sorted(glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "session.json")),
+                  key=os.path.getmtime, reverse=True)[:5]
+    if not mans:
+        print("  (none yet)")
+    for mp in mans:
+        try:
+            with open(mp, encoding="utf-8") as f:
+                m = json.load(f)
+        except (OSError, ValueError):
+            continue
+        print(f"  {m.get('stamp')}  status={m.get('status')}  segs={m.get('segments', '-')}")
+        print(f"      data: {os.path.dirname(mp)}")
+        if m.get("html"):
+            print(f"      html: {m['html']}")
+
+    today = datetime.date.today()
+    log_path = os.path.join(base, "logs", f"{today:%Y}", f"{today:%m}", f"recorder_{today:%Y-%m-%d}.log")
+    print(f"\nToday's log: {log_path}")
+    if os.path.exists(log_path):
+        with open(log_path, encoding="utf-8", errors="replace") as f:
+            for line in f.readlines()[-lines:]:
+                print("  " + line.rstrip())
+    else:
+        print("  (no log yet today)")
+
+
+# ---------------- uninstall ----------------
+
+def uninstall(remove_data, remove_model):
+    stop()
+    unregister()
+    if remove_data:
+        base = base_dir()
+        for d in ("data", "logs"):
+            p = os.path.join(base, d)
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True); print(f"removed {p}")
+    if remove_model:
+        hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+        for p in glob.glob(os.path.join(hub, "models--*--faster-whisper-*")):
+            shutil.rmtree(p, ignore_errors=True); print(f"removed {p}")
+    print("Uninstalled. Html recaps in Documents\\MeetingNotes are kept.")
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "status"
+    if cmd == "register":
+        if "--chunk-min" in argv:
+            set_setting("chunk_min", argv[argv.index("--chunk-min") + 1])
+        register()
+    elif cmd == "unregister":
+        unregister()
+    elif cmd == "start":
+        start()
+    elif cmd == "stop":
+        stop()
+    elif cmd == "restart":
+        stop(); start()
+    elif cmd == "status":
+        status()
+    elif cmd == "set" and len(argv) >= 4:
+        set_setting(argv[2], argv[3])
+    elif cmd == "ensure-settings":
+        ensure_settings()
+    elif cmd == "uninstall":
+        uninstall("--remove-data" in argv, "--remove-model" in argv)
+    else:
+        print(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)

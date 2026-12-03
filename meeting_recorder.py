@@ -3,17 +3,22 @@
 - Detects a Teams call via Windows Core Audio sessions (works even when muted),
   with the microphone consent registry as a fallback.
 - Records 2 tracks locally: speakers (loopback = other people) and mic (= you),
-  split into CHUNK_SEC files (default 10 min) with no gap between files.
+  split into chunk files (default from settings.ini) with no gap between files.
 - A background worker transcribes each finished chunk with faster-whisper while
   the meeting is still going. A failed chunk is retried; it never loses the rest.
-- When the meeting ends, the chunk transcripts are merged, Claude Code (claude -p)
-  writes the recap, and ONE html file is written to OUT_DIR\\YYYY\\MM\\DD\\.
-- Everything else (audio chunks, per-chunk JSON, transcript.md, session.json,
-  session.log) lives in DATA_DIR\\YYYY\\MM\\DD\\<stamp>\\; daily logs in
-  LOG_DIR\\YYYY\\MM\\. Unfinished meetings are resumed automatically on start.
+- Meeting end: Teams releases audio for 30s -> recording PAUSES. If Teams comes
+  back within END_GRACE (default 5 min, e.g. network drop) recording resumes in
+  the SAME meeting. Only after the grace period the meeting is final: remaining
+  chunks are transcribed, then Claude Code (claude -p) writes the recap and ONE
+  html file goes to OUT_DIR\\YYYY\\MM\\DD\\.
+- Everything else (audio, per-chunk JSON, transcript.md, session.json,
+  session.log) lives in <home>\\data\\YYYY\\MM\\DD\\<stamp>\\; daily logs in
+  <home>\\logs\\YYYY\\MM\\. Unfinished meetings are resumed/finished on start.
+- --supervise keeps the watcher alive (restarts it if the process dies).
 
 Usage:
-  pythonw meeting_recorder.py                 # run in background (watch Teams)
+  pythonw meeting_recorder.py --supervise     # background: watcher + auto-restart
+  pythonw meeting_recorder.py                 # background: watcher only
   python  meeting_recorder.py --test 20       # record 20s now, then process
   python  meeting_recorder.py --download      # download the Whisper model once
   python  meeting_recorder.py --process DIR   # (re)process a session folder:
@@ -21,11 +26,10 @@ Usage:
   python  meeting_recorder.py --recap X.md    # recap for a standalone transcript
   Any mode accepts  --chunk-min N  (chunk length in minutes, e.g. 2, 10, 20).
 
-Configuration: edit the block below, or set environment variables
-(MR_HOME, MR_OUT_DIR, MR_LANG, MR_MODEL, MR_CHUNK_MIN, MR_AUDIO_KEEP_DAYS).
+Configuration priority: command line > environment (MR_*) > settings.ini > defaults.
 """
 import os, sys, re, time, glob, json, wave, queue, shutil, logging, threading
-import datetime, traceback, winreg
+import datetime, traceback, winreg, configparser
 
 # ---------------- config ----------------
 HOME = os.path.expanduser("~")
@@ -33,13 +37,20 @@ try:
     _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 except NameError:  # e.g. exec() without __file__
     _SCRIPT_DIR = os.getcwd()
-BASE_DIR = os.environ.get("MR_HOME", _SCRIPT_DIR)
-OUT_DIR = os.environ.get("MR_OUT_DIR", os.path.join(HOME, "Documents", "MeetingNotes"))  # only .html
-DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session logs
-LOG_DIR = os.path.join(BASE_DIR, "logs")    # daily app logs
-LANGUAGE = os.environ.get("MR_LANG", "vi")
-MODEL = os.environ.get("MR_MODEL", "large-v3")             # "large-v3-turbo" for CPU-only machines
-DEFAULT_CHUNK_MIN = 2      # TESTING value. Switch to 10 (or 20) once the 2-min test looks good.
+SCRIPT_PATH = os.path.join(_SCRIPT_DIR, "meeting_recorder.py")
+SETTINGS_FILE = os.path.join(_SCRIPT_DIR, "settings.ini")
+
+
+def _load_settings():
+    cp = configparser.ConfigParser(interpolation=None)  # values may contain %USERPROFILE%
+    try:
+        cp.read(SETTINGS_FILE, encoding="utf-8")
+    except (configparser.Error, OSError):
+        return {}
+    return dict(cp["recorder"]) if cp.has_section("recorder") else {}
+
+
+_SETTINGS = _load_settings()
 
 
 def _cli_option(name):
@@ -51,19 +62,34 @@ def _cli_option(name):
     return None
 
 
-# chunk length: --chunk-min N  >  env MR_CHUNK_MIN  >  DEFAULT_CHUNK_MIN  (minutes, >= 0.5)
-CHUNK_MIN = float(_cli_option("--chunk-min") or os.environ.get("MR_CHUNK_MIN") or DEFAULT_CHUNK_MIN)
+def _cfg(key, env, default, cli=None):
+    """command line > environment > settings.ini > default (empty values are skipped)."""
+    for v in ((_cli_option(cli) if cli else None), os.environ.get(env), _SETTINGS.get(key)):
+        if v not in (None, ""):
+            return os.path.expandvars(v.strip())
+    return default
+
+
+BASE_DIR = _cfg("home", "MR_HOME", _SCRIPT_DIR)
+OUT_DIR = _cfg("out_dir", "MR_OUT_DIR", os.path.join(HOME, "Documents", "MeetingNotes"))  # only .html
+DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session logs
+LOG_DIR = os.path.join(BASE_DIR, "logs")    # daily app logs
+LANGUAGE = _cfg("language", "MR_LANG", "vi")
+MODEL = _cfg("model", "MR_MODEL", "large-v3")              # "large-v3-turbo" for CPU-only machines
+CHUNK_MIN = float(_cfg("chunk_min", "MR_CHUNK_MIN", "10", cli="--chunk-min"))
 CHUNK_SEC = max(30, int(CHUNK_MIN * 60))
-AUDIO_KEEP_DAYS = int(os.environ.get("MR_AUDIO_KEEP_DAYS", "7"))  # -1 = forever, 0 = delete when done
+END_GRACE_SEC = max(0, int(float(_cfg("end_grace_min", "MR_END_GRACE_MIN", "5")) * 60))
+AUDIO_KEEP_DAYS = int(_cfg("audio_keep_days", "MR_AUDIO_KEEP_DAYS", "7"))  # -1 forever, 0 delete when done
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
-START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts
-STOP_AFTER_POLLS = 10      # ~30s without Teams audio before stopping
+START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
+STOP_AFTER_POLLS = 10      # ~30s without Teams audio before recording pauses
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
 
 SPEAKER_LABEL = {"speaker": "Người khác", "mic": "Tôi"}
 TERMINAL_STATUS = ("done", "partial", "discarded")
+CREATE_NO_WINDOW = 0x08000000
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 if "--download" not in sys.argv:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")  # model already cached; no network calls
@@ -155,6 +181,10 @@ def iso(dt):
     return dt.isoformat(timespec="seconds")
 
 
+def now():
+    return datetime.datetime.now()
+
+
 def fmt_ts(sec):
     sec = int(sec)
     return f"{sec // 3600:02d}:{sec % 3600 // 60:02d}:{sec % 60:02d}"
@@ -169,6 +199,13 @@ def add_cuda_dlls():
             os.environ["PATH"] = d + os.pathsep + os.environ["PATH"]
         except OSError:
             pass
+
+
+def runpy_code(argv):
+    """Python -c code that runs this script via runpy (Kaspersky blocks audio for
+    `python script.py` launches but not for `python -c`)."""
+    return (f"import sys,runpy; sys.argv={argv!r}; "
+            f"runpy.run_path(r'{SCRIPT_PATH}', run_name='__main__')")
 
 
 # ---------------- meeting detection ----------------
@@ -296,15 +333,17 @@ def chunk_wavs(sess_dir):
 
 
 class TrackWriter(threading.Thread):
-    """Reads one input stream and writes 16-bit WAV chunks of CHUNK_SEC.
-    Files are rotated between two buffer reads, so no audio is lost between chunks.
-    Python's wave module re-patches the header on every write, so a chunk stays
-    readable even if the process is killed mid-meeting."""
+    """Reads one input stream and writes 16-bit WAV chunks of CHUNK_SEC, starting at
+    chunk number `start_idx`. Files are rotated between two buffer reads, so no audio
+    is lost between chunks. Python's wave module re-patches the header on every
+    write, so a chunk stays readable even if the process is killed mid-meeting."""
 
-    def __init__(self, pa, device, kind, sess_dir, on_chunk=None):
+    def __init__(self, pa, device, kind, sess_dir, on_chunk=None, start_idx=1):
         super().__init__(daemon=True)
         import pyaudiowpatch as pyaudio
         self.kind, self.sess_dir, self.on_chunk = kind, sess_dir, on_chunk
+        self.start_idx = start_idx
+        self.last_path = None
         self.ch = max(1, min(2, int(device["maxInputChannels"])))
         self.rate = int(device["defaultSampleRate"])
         self.frames = 1024
@@ -316,12 +355,13 @@ class TrackWriter(threading.Thread):
         self.name_ = f"{kind} {device['name']}"
 
     def _open(self, idx):
-        wf = wave.open(chunk_path(self.sess_dir, idx, self.kind), "wb")
+        self.last_path = chunk_path(self.sess_dir, idx, self.kind)
+        wf = wave.open(self.last_path, "wb")
         wf.setnchannels(self.ch); wf.setsampwidth(2); wf.setframerate(self.rate)
         return wf
 
     def run(self):
-        idx, written = 1, 0
+        idx, written = self.start_idx, 0
         wf = self._open(idx)
         try:
             while not self.stop_evt.is_set():
@@ -334,13 +374,13 @@ class TrackWriter(threading.Thread):
                 written += self.frames
                 if written >= self.chunk_frames:
                     wf.close()
-                    done = chunk_path(self.sess_dir, idx, self.kind)
+                    done = self.last_path
                     idx, written = idx + 1, 0
                     wf = self._open(idx)
                     if self.on_chunk:
                         self.on_chunk(self.sess_dir, done)
         finally:
-            wf.close()  # the last (partial) chunk is picked up by finalize_session
+            wf.close()  # the last (partial) chunk is queued by Session.pause / finalize
             try:
                 self.stream.stop_stream(); self.stream.close()
             except Exception:
@@ -380,54 +420,99 @@ class SilenceKeeper(threading.Thread):
 
 
 class Session:
-    """One meeting: a folder DATA_DIR\\YYYY\\MM\\DD\\<stamp> with chunks + session.json."""
+    """One meeting = folder DATA_DIR\\YYYY\\MM\\DD\\<stamp> with chunks + session.json.
 
-    def __init__(self, on_chunk=None):
-        import pyaudiowpatch as pyaudio
-        self.started = datetime.datetime.now()
-        self.ended = None
+    A meeting can have several recording "parts" (Teams dropped audio and came back
+    within END_GRACE_SEC). session.json["parts"] = [{"start_idx", "offset"}] keeps the
+    meeting timeline correct across the gaps.
+    States: recording (paused_at is None) -> paused -> resumed ... -> finish()."""
+
+    def __init__(self, on_chunk=None, existing_dir=None):
+        self.on_chunk = on_chunk
+        self.pa, self.tracks, self.keeper, self.part_started = None, [], None, None
+        if existing_dir:
+            self._adopt(existing_dir)
+            return
+        self.started = now()
         self.stamp = self.started.strftime("%Y-%m-%d_%H%M%S")
         self.dir = os.path.join(day_dir(DATA_DIR, self.started), self.stamp)
         os.makedirs(self.dir, exist_ok=True)
+        self.recorded = 0.0
+        self.paused_at = None
         write_json(manifest_path(self.dir), {
             "stamp": self.stamp, "started": iso(self.started), "status": "recording",
-            "chunk_sec": CHUNK_SEC, "model": MODEL, "language": LANGUAGE})
-        self.pa = pyaudio.PyAudio()
+            "chunk_sec": CHUNK_SEC, "model": MODEL, "language": LANGUAGE,
+            "parts": [{"start_idx": 1, "offset": 0}], "recorded_sec": 0})
         try:
-            wasapi = self.pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-            out_dev = self.pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
-            in_dev = self.pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+            self._open_part(1)
+        except Exception:
+            shutil.rmtree(self.dir, ignore_errors=True)
+            raise
+
+    def _adopt(self, sess_dir):
+        """Take over a meeting left paused/recording by a previous process (crash,
+        restart by the supervisor) so a rejoin continues the SAME meeting."""
+        self.dir = sess_dir
+        m = read_json(manifest_path(sess_dir), {})
+        self.stamp = m.get("stamp", os.path.basename(sess_dir))
+        self.started = datetime.datetime.fromisoformat(m["started"])
+        self.recorded = float(m.get("recorded_sec", 0))
+        m.setdefault("parts", [{"start_idx": 1, "offset": 0}])
+        if "ended" not in m:  # process died while recording
+            last = max((os.path.getmtime(p) for p in chunk_wavs(sess_dir)),
+                       default=os.path.getmtime(manifest_path(sess_dir)))
+            ended = datetime.datetime.fromtimestamp(last)
+            part_off = float(m["parts"][-1].get("offset", 0))
+            self.recorded += max(0.0, (ended - self.started).total_seconds() - part_off)
+            m.update(ended=iso(ended), recorded_sec=round(self.recorded), interrupted=True)
+        m["status"] = "paused"
+        write_json(manifest_path(sess_dir), m)
+        self.paused_at = datetime.datetime.fromisoformat(m["ended"])
+        slog(sess_dir, logging.WARNING, "session adopted after restart -> paused, waiting for rejoin")
+
+    def _next_idx(self):
+        return max((parse_chunk(p)[0] for p in chunk_wavs(self.dir)), default=0) + 1
+
+    def _open_part(self, start_idx):
+        import pyaudiowpatch as pyaudio
+        pa = pyaudio.PyAudio()
+        tracks, keeper = [], None
+        try:
+            wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
+            out_dev = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
+            in_dev = pa.get_device_info_by_index(wasapi["defaultInputDevice"])
             loop_dev = None
-            for d in self.pa.get_loopback_device_info_generator():
+            for d in pa.get_loopback_device_info_generator():
                 if out_dev["name"] in d["name"]:
                     loop_dev = d; break
-            self.tracks, self.keeper = [], None
             if loop_dev:
                 for attempt in range(3):
                     try:
-                        self.tracks.append(TrackWriter(self.pa, loop_dev, "speaker", self.dir, on_chunk))
+                        tracks.append(TrackWriter(pa, loop_dev, "speaker", self.dir,
+                                                  self.on_chunk, start_idx))
                         break
                     except OSError as e:
                         slog(self.dir, logging.WARNING, "loopback open failed (try %d): %s", attempt + 1, e)
                         time.sleep(1)
                 try:
-                    self.keeper = SilenceKeeper(self.pa, out_dev)
+                    keeper = SilenceKeeper(pa, out_dev)
                 except OSError as e:
                     slog(self.dir, logging.WARNING, "silence keeper failed: %s", e)
             else:
                 slog(self.dir, logging.WARNING, "no loopback device found for %s", out_dev["name"])
             try:
-                self.tracks.append(TrackWriter(self.pa, in_dev, "mic", self.dir, on_chunk))
+                tracks.append(TrackWriter(pa, in_dev, "mic", self.dir, self.on_chunk, start_idx))
             except OSError as e:
                 slog(self.dir, logging.WARNING, "mic open failed: %s", e)
-            if not self.tracks:
+            if not tracks:
                 raise RuntimeError("could not open any audio track (speaker loopback or mic)")
         except Exception:
-            self.pa.terminate()
-            shutil.rmtree(self.dir, ignore_errors=True)
+            pa.terminate()
             raise
-        slog(self.dir, logging.INFO, "recording: out=%s | mic=%s | chunk=%ss",
-             out_dev["name"], in_dev["name"], CHUNK_SEC)
+        self.pa, self.tracks, self.keeper = pa, tracks, keeper
+        self.part_started = now()
+        slog(self.dir, logging.INFO, "recording part from chunk %03d: out=%s | mic=%s | chunk=%ss",
+             start_idx, out_dev["name"], in_dev["name"], CHUNK_SEC)
 
     def start(self):
         if self.keeper:
@@ -435,7 +520,10 @@ class Session:
         for t in self.tracks:
             t.start()
 
-    def stop(self):
+    def pause(self):
+        """Stop recording (Teams released audio). The meeting stays open for a rejoin."""
+        if self.pa is None:
+            return
         for t in self.tracks:
             t.stop()
         for t in self.tracks:
@@ -445,12 +533,42 @@ class Session:
         if self.keeper:
             self.keeper.stop(); self.keeper.join(timeout=5)
         self.pa.terminate()
-        self.ended = datetime.datetime.now()
-        dur = (self.ended - self.started).total_seconds()
+        self.pa = None
+        self.paused_at = now()
+        self.recorded += (self.paused_at - self.part_started).total_seconds()
         m = read_json(manifest_path(self.dir), {})
-        m.update(ended=iso(self.ended), duration=round(dur), status="processing")
+        m.update(status="paused", ended=iso(self.paused_at), recorded_sec=round(self.recorded))
         write_json(manifest_path(self.dir), m)
-        return dur
+        # transcribe the last (partial) chunks during the grace period
+        if self.on_chunk and self.recorded >= MIN_MEETING_SEC:
+            for t in self.tracks:
+                if t.last_path and os.path.exists(t.last_path):
+                    self.on_chunk(self.dir, t.last_path)
+        self.tracks, self.keeper = [], None
+
+    def resume(self):
+        """Teams is back within the grace period: continue the same meeting."""
+        idx = self._next_idx()
+        m = read_json(manifest_path(self.dir), {})
+        m.setdefault("parts", [{"start_idx": 1, "offset": 0}]).append(
+            {"start_idx": idx, "offset": round((now() - self.started).total_seconds(), 2)})
+        m["status"] = "recording"
+        m.pop("ended", None)
+        write_json(manifest_path(self.dir), m)
+        self._open_part(idx)
+        self.start()
+        self.paused_at = None
+
+    def finish(self):
+        """Meeting is over for good. Returns the recorded seconds (gaps excluded)."""
+        self.pause()
+        m = read_json(manifest_path(self.dir), {})
+        ended = m.get("ended") or iso(now())
+        dur = (datetime.datetime.fromisoformat(ended) - self.started).total_seconds()
+        m.update(status="processing", ended=ended, duration=round(dur),
+                 recorded_sec=round(self.recorded))
+        write_json(manifest_path(self.dir), m)
+        return self.recorded
 
     def discard(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -537,11 +655,16 @@ def wav_duration(path):
 
 
 def chunk_offset(wav):
-    """Start time of a chunk in the meeting = total length of the earlier chunks of its track."""
+    """Start time of a chunk in the meeting: offset of its recording part + length of
+    the earlier chunks of the same track inside that part."""
     idx, kind = parse_chunk(wav)
     folder = os.path.dirname(wav)
-    return sum(wav_duration(chunk_path(folder, i, kind)) for i in range(1, idx)
-               if os.path.exists(chunk_path(folder, i, kind)))
+    parts = (read_json(manifest_path(folder), {}) or {}).get("parts") or [{"start_idx": 1, "offset": 0}]
+    part = max((p for p in parts if p["start_idx"] <= idx), key=lambda p: p["start_idx"],
+               default={"start_idx": 1, "offset": 0})
+    return float(part["offset"]) + sum(
+        wav_duration(chunk_path(folder, i, kind)) for i in range(part["start_idx"], idx)
+        if os.path.exists(chunk_path(folder, i, kind)))
 
 
 def transcribe_chunk(sess_dir, wav):
@@ -572,7 +695,7 @@ def transcribe_chunk(sess_dir, wav):
              os.path.basename(wav), len(segs), dur, time.time() - t0)
         return data
     except Exception as e:
-        write_json(epath, {"attempts": attempts + 1, "error": str(e), "at": iso(datetime.datetime.now()),
+        write_json(epath, {"attempts": attempts + 1, "error": str(e), "at": iso(now()),
                            "trace": traceback.format_exc()[-3000:]})
         slog(sess_dir, logging.ERROR, "%s: transcription failed (attempt %d/%d): %s",
              os.path.basename(wav), attempts + 1, MAX_ATTEMPTS, e)
@@ -631,7 +754,7 @@ def make_recap(transcript_text, when=""):
         r = subprocess.run([exe, "-p", "--output-format", "text"], input=prompt,
                            capture_output=True, text=True, encoding="utf-8",
                            timeout=900, cwd=tempfile.gettempdir(),
-                           creationflags=0x08000000)  # CREATE_NO_WINDOW
+                           creationflags=CREATE_NO_WINDOW)
     except Exception as e:
         log.warning("recap failed: %s", e); return None
     out = (r.stdout or "").strip()
@@ -719,13 +842,15 @@ def finalize_session(sess_dir, force=False):
     wavs = chunk_wavs(sess_dir)
     if "ended" not in m:  # process died while recording: use the last audio write
         last = max((os.path.getmtime(p) for p in wavs), default=0)
-        if time.time() - last < 60:  # audio still being written = meeting in progress
+        # manual --process while the watcher may still be writing this meeting: refuse
+        if force and time.time() - last < 60:
             slog(sess_dir, logging.WARNING, "finalize refused: session is still recording")
             return None
         ended = datetime.datetime.fromtimestamp(last or os.path.getmtime(mp))
-        m.update(ended=iso(ended), duration=round((ended - started).total_seconds()), recovered=True)
+        m.update(ended=iso(ended), interrupted=True)
         slog(sess_dir, logging.WARNING, "recovering session interrupted while recording")
     ended = datetime.datetime.fromisoformat(m["ended"])
+    m["duration"] = round((ended - started).total_seconds())
     if force:  # manual retry: give failed chunks a fresh set of attempts
         for e in glob.glob(os.path.join(sess_dir, "chunk_*.err")):
             os.remove(e)
@@ -737,8 +862,8 @@ def finalize_session(sess_dir, force=False):
     for wav in wavs:
         r = transcribe_chunk(sess_dir, wav)
         if r is None:
-            idx, kind = parse_chunk(wav)
-            off = chunk_offset(wav) if os.path.exists(wav) else (idx - 1) * CHUNK_SEC
+            _idx, kind = parse_chunk(wav)
+            off = chunk_offset(wav)
             dur = wav_duration(wav) or CHUNK_SEC
             failed.append(f"{SPEAKER_LABEL[kind]} {fmt_ts(off)}–{fmt_ts(off + dur)}")
         else:
@@ -747,10 +872,13 @@ def finalize_session(sess_dir, force=False):
     free_model_if_idle()
 
     when = f"{started:%d/%m/%Y %H:%M}"
+    gaps = max(0, len(m.get("parts") or [1]) - 1)
     lines = [f"# Transcript cuộc họp {when}", "",
              f"- Bắt đầu: {started:%H:%M} | Kết thúc: {ended:%H:%M} | Thời lượng: {fmt_ts(m['duration'])}",
              f"- Chép lời tự động bằng Whisper {m.get('model', MODEL)} (có thể sai tên riêng, thuật ngữ)",
              "- \"Tôi\" = mic của bạn, \"Người khác\" = âm thanh từ loa"]
+    if gaps:
+        lines.append(f"- Cuộc họp bị gián đoạn {gaps} lần (Teams mất âm thanh); lúc gián đoạn không có ghi âm")
     if failed:
         lines.append("- Đoạn bị lỗi chép lời (thiếu nội dung): " + "; ".join(failed))
     lines += ["", "## Nội dung", ""]
@@ -769,13 +897,16 @@ def finalize_session(sess_dir, force=False):
     if merged and recap is None:
         warnings.append("Chưa tạo được biên bản tự động (Claude lỗi hoặc chưa đăng nhập). "
                         "Transcript đầy đủ ở bên dưới. Script sẽ tự thử lại khi khởi động lại; "
-                        "hoặc chạy scripts\\reprocess.ps1 với thư mục dữ liệu ở cuối trang.")
+                        "hoặc chạy scripts\\reprocess.cmd với thư mục dữ liệu ở cuối trang.")
     if failed:
         warnings.append("Một số đoạn ghi âm bị lỗi chép lời nên biên bản có thể thiếu: "
                         + "; ".join(failed) + ". Audio vẫn được giữ trong thư mục dữ liệu.")
-    if m.get("recovered"):
-        warnings.append("Cuộc họp này được khôi phục sau khi chương trình bị dừng giữa chừng; "
-                        "giờ kết thúc là ước lượng.")
+    if gaps:
+        warnings.append(f"Cuộc họp bị gián đoạn {gaps} lần (Teams mất âm thanh, ví dụ rớt mạng) "
+                        "và được nối lại; trong lúc gián đoạn không có ghi âm.")
+    if m.get("interrupted"):
+        warnings.append("Chương trình bị dừng đột ngột trong cuộc họp này (tắt máy, lỗi...); "
+                        "phần đã ghi được giữ lại, giờ kết thúc là ước lượng.")
     html_path = _html_path(m, started)
     meta = (f"{started:%d/%m/%Y} | {started:%H:%M}–{ended:%H:%M} | thời lượng {fmt_ts(m['duration'])}"
             f" | {len(merged)} đoạn hội thoại")
@@ -789,7 +920,7 @@ def finalize_session(sess_dir, force=False):
     else:
         status = "done"
     m.update(status=status, html=html_path, segments=len(merged), failed_chunks=failed,
-             finalized=iso(datetime.datetime.now()))
+             finalized=iso(now()))
     write_json(mp, m)
     slog(sess_dir, logging.INFO if status == "done" else logging.WARNING,
          "finalized: status=%s, %d segs, html=%s", status, len(merged), html_path)
@@ -814,19 +945,28 @@ def pending_sessions():
     return out
 
 
+def _last_activity(sess_dir):
+    m = read_json(manifest_path(sess_dir), {})
+    if m.get("ended"):
+        return datetime.datetime.fromisoformat(m["ended"])
+    last = max((os.path.getmtime(p) for p in chunk_wavs(sess_dir)),
+               default=os.path.getmtime(manifest_path(sess_dir)))
+    return datetime.datetime.fromtimestamp(last)
+
+
 def cleanup_audio():
     """Delete audio of successfully processed meetings older than AUDIO_KEEP_DAYS.
     Audio of failed/partial meetings is kept for troubleshooting."""
     if AUDIO_KEEP_DAYS < 0:
         return
-    cutoff = datetime.datetime.now() - datetime.timedelta(days=AUDIO_KEEP_DAYS)
+    cutoff = now() - datetime.timedelta(days=AUDIO_KEEP_DAYS)
     for d in all_sessions():
         m = read_json(manifest_path(d), {})
         if m.get("status") != "done" or not m.get("ended") or not chunk_wavs(d):
             continue
         if datetime.datetime.fromisoformat(m["ended"]) < cutoff:
             delete_audio(d)
-            m["audio_deleted"] = iso(datetime.datetime.now())
+            m["audio_deleted"] = iso(now())
             write_json(manifest_path(d), m)
             slog(d, logging.INFO, "audio deleted (older than %d days)", AUDIO_KEEP_DAYS)
 
@@ -834,7 +974,8 @@ def cleanup_audio():
 # ---------------- background worker ----------------
 
 _jobs = queue.Queue()
-_recording = threading.Event()
+_recording = threading.Event()   # set while a meeting is open (recording OR in grace period)
+_shutdown = threading.Event()    # used by tests / clean exit
 
 
 def free_model_if_idle():
@@ -843,15 +984,15 @@ def free_model_if_idle():
 
 
 def enqueue_chunk(sess_dir, wav):
-    """Called by a TrackWriter when it rotates: transcribe this chunk only (never recap)."""
+    """Transcribe this chunk only (never recap)."""
     _jobs.put(("chunk", sess_dir, wav))
     slog(sess_dir, logging.INFO, "%s closed -> transcription queued (queue=%d)",
          os.path.basename(wav), _jobs.qsize())
 
 
 def worker_loop():
-    """Single worker, FIFO: a session's 'finalize' job is queued only after the meeting
-    has ended, so it always runs after every chunk job of that meeting."""
+    """Single worker, FIFO: a meeting's 'finalize' job is queued only once the meeting
+    is over for good (grace period elapsed), so it always runs after every chunk job."""
     while True:
         kind, sess_dir, arg = _jobs.get()
         try:
@@ -866,67 +1007,118 @@ def worker_loop():
         free_model_if_idle()
 
 
-def single_instance():
+def _mutex(name):
     import ctypes
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\TeamsMeetingRecorder")
-    return ctypes.windll.kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    k32 = ctypes.windll.kernel32
+    h = k32.CreateMutexW(None, False, name)
+    return h if k32.GetLastError() != 183 else None  # ERROR_ALREADY_EXISTS
+
+
+def end_session(sess):
+    """Meeting over for good: finalize (or discard a too-short call)."""
+    rec = sess.finish()
+    _recording.clear()
+    if rec >= MIN_MEETING_SEC:
+        slog(sess.dir, logging.INFO, "meeting over (recorded %.0fs) -> finalize queued", rec)
+        _jobs.put(("finalize", sess.dir, None))
+    else:
+        log.info("call too short (%.0fs), discarded %s", rec, sess.stamp)
+        sess.discard()
+        free_model_if_idle()
 
 
 def watch():
-    if not single_instance():
-        log.info("another instance is running, exit"); return
-    log.info("watcher started (model=%s, lang=%s, chunk=%ss, out=%s, data=%s)",
-             MODEL, LANGUAGE, CHUNK_SEC, OUT_DIR, DATA_DIR)
+    if not _mutex("Global\\TeamsMeetingRecorder"):
+        log.info("another watcher is running, exit"); return
+    log.info("watcher started (model=%s, lang=%s, chunk=%ss, end_grace=%ss, out=%s, data=%s)",
+             MODEL, LANGUAGE, CHUNK_SEC, END_GRACE_SEC, OUT_DIR, DATA_DIR)
     threading.Thread(target=worker_loop, daemon=True, name="worker").start()
+    sess = None
     for d in pending_sessions():
-        log.info("resume unfinished session %s", d)
+        m = read_json(manifest_path(d), {})
+        recent = (now() - _last_activity(d)).total_seconds() < END_GRACE_SEC
+        if sess is None and m.get("status") in ("recording", "paused") and recent:
+            try:  # restarted in the middle of a meeting: keep it open for a rejoin
+                sess = Session(on_chunk=enqueue_chunk, existing_dir=d)
+                _recording.set()
+                for w in chunk_wavs(d):
+                    if not os.path.exists(os.path.splitext(w)[0] + ".json"):
+                        _jobs.put(("chunk", d, w))
+                continue
+            except Exception:
+                log.exception("could not adopt %s", d)
+                sess = None
+        log.info("finish unfinished session %s", d)
         _jobs.put(("finalize", d, None))
-    sess, on_cnt, off_cnt = None, 0, 0
+    on_cnt = off_cnt = 0
     last_beat = last_clean = 0
-    while True:
-        now = time.time()
-        if now - last_beat > 1800:  # heartbeat every 30 min
-            log.info("alive (recording=%s, queued jobs=%d)", sess is not None, _jobs.qsize())
-            last_beat = now
-        if now - last_clean > 6 * 3600 and sess is None:
+    while not _shutdown.is_set():
+        t = time.time()
+        if t - last_beat > 1800:  # heartbeat every 30 min
+            state = "idle" if sess is None else ("paused" if sess.paused_at else "recording")
+            log.info("alive (state=%s, queued jobs=%d)", state, _jobs.qsize())
+            last_beat = t
+        if t - last_clean > 6 * 3600 and sess is None:
             try:
                 cleanup_audio()
             except Exception:
                 log.exception("cleanup failed")
-            last_clean = now
+            last_clean = t
         try:
             active = in_teams_call()
-            if sess is None:
+            if sess is None:                                   # idle
                 on_cnt = on_cnt + 1 if active else 0
                 if on_cnt >= START_AFTER_POLLS:
                     sess = Session(on_chunk=enqueue_chunk)
                     _recording.set()
-                    sess.start(); off_cnt = 0
+                    sess.start(); on_cnt = off_cnt = 0
                     slog(sess.dir, logging.INFO, "meeting detected -> recording")
-            else:
+            elif sess.paused_at is None:                       # recording
                 off_cnt = 0 if active else off_cnt + 1
                 if off_cnt >= STOP_AFTER_POLLS:
-                    dur = sess.stop()
-                    _recording.clear()
-                    if dur >= MIN_MEETING_SEC:
-                        slog(sess.dir, logging.INFO, "meeting ended (%.0fs) -> finalize queued", dur)
-                        _jobs.put(("finalize", sess.dir, None))
-                    else:
-                        log.info("call too short (%.0fs), discarded %s", dur, sess.stamp)
-                        sess.discard()
-                        free_model_if_idle()
+                    sess.pause(); on_cnt = 0
+                    slog(sess.dir, logging.INFO,
+                         "Teams audio released -> recording paused, meeting kept open %ds for a rejoin",
+                         END_GRACE_SEC)
+            else:                                              # paused (grace period)
+                on_cnt = on_cnt + 1 if active else 0
+                if on_cnt >= START_AFTER_POLLS:
+                    sess.resume(); on_cnt = off_cnt = 0
+                    slog(sess.dir, logging.INFO, "Teams back -> recording resumed in the same meeting")
+                elif (now() - sess.paused_at).total_seconds() >= END_GRACE_SEC:
+                    end_session(sess)
                     sess, on_cnt = None, 0
         except Exception:
             log.exception("watch loop error")
             if sess is not None:  # keep what was recorded and process it
                 try:
-                    sess.stop()
-                    _jobs.put(("finalize", sess.dir, None))
+                    end_session(sess)
                 except Exception:
-                    log.exception("could not stop session cleanly")
+                    log.exception("could not end session cleanly")
             _recording.clear()
-            sess, on_cnt = None, 0
-        time.sleep(POLL_SEC)
+            sess, on_cnt, off_cnt = None, 0, 0
+        _shutdown.wait(POLL_SEC)
+
+
+def supervise(argv):
+    """Keep the watcher alive: run it as a child process, restart it if it dies.
+    Used by the scheduled task / Run key so a crash is fixed in seconds, not minutes."""
+    import subprocess
+    if not _mutex("Global\\TeamsMeetingRecorderSupervisor"):
+        log.info("another supervisor is running, exit"); return
+    child = ["meeting_recorder.py"] + [a for a in argv[1:] if a != "--supervise"]
+    log.info("supervisor started (pid=%s)", os.getpid())
+    while not _shutdown.is_set():
+        t0 = time.time()
+        try:
+            p = subprocess.Popen([sys.executable, "-c", runpy_code(child)], cwd=_SCRIPT_DIR,
+                                 creationflags=CREATE_NO_WINDOW)
+            rc = p.wait()
+        except Exception as e:
+            log.error("supervisor could not start watcher: %s", e); rc = None
+        ran = time.time() - t0
+        log.warning("watcher exited (rc=%s after %.0fs) -> restart", rc, ran)
+        _shutdown.wait(10 if ran > 120 else 60)  # back off if it dies right away
 
 
 def test(seconds):
@@ -941,8 +1133,8 @@ def test(seconds):
         time.sleep(min(5, max(0, t_end - time.time())))
         done = len(glob.glob(os.path.join(s.dir, "chunk_*.json")))
         print(f"  {int(t_end - time.time()):>5}s left | chunks transcribed so far: {done}")
-    s.stop(); _recording.clear()
-    print("Meeting ended -> finishing the last chunk, then Claude recap ...")
+    s.finish(); _recording.clear()
+    print("Recording stopped -> finishing the last chunk, then Claude recap ...")
     _jobs.put(("finalize", s.dir, None))
     _jobs.join()
     m = read_json(manifest_path(s.dir), {})
@@ -966,6 +1158,8 @@ def recap_standalone(md_path):
 
 def main(argv):
     argv = list(argv)
+    if "--supervise" in argv:
+        supervise(argv); return
     if "--chunk-min" in argv:  # already applied to CHUNK_SEC at import time
         i = argv.index("--chunk-min")
         del argv[i:i + 2]

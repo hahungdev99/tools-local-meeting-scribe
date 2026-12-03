@@ -16,3 +16,6 @@ recorder.log
 # Meeting data and logs (audio, transcripts) - stay on this machine
 data/
 logs/
+
+# Local settings (copied from settings.example.ini by the installer)
+settings.ini
