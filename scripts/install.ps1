@@ -53,14 +53,13 @@ if ($hasNvidia) {
 }
 
 # 3. Output folders
-New-Item -ItemType Directory -Force "$root\audio", "$env:USERPROFILE\Documents\MeetingNotes" | Out-Null
+New-Item -ItemType Directory -Force "$env:USERPROFILE\Documents\MeetingNotes" | Out-Null
 
 # 4. Whisper model
 if (-not $SkipModel) {
     Write-Host "Downloading Whisper model (once, ~3 GB) ..."
     & $py -c "import sys,runpy; sys.argv=['meeting_recorder.py','--download']; runpy.run_path(r'$root\meeting_recorder.py', run_name='__main__')"
-    if ($LASTEXITCODE -ne 0) { throw "model download failed, see recorder.log" }
-    Get-Content "$root\recorder.log" -Tail 2
+    if ($LASTEXITCODE -ne 0) { throw "model download failed, see logs\YYYY\MM\recorder_*.log" }
 }
 
 # 5. Claude Code check (not fatal)
@@ -77,4 +76,4 @@ if ($RegisterTask) {
     & (Join-Path $PSScriptRoot "register_task.ps1")
 }
 
-Write-Host "Done. Quick test: .\scripts\test_record.ps1 -Seconds 20" -ForegroundColor Green
+Write-Host "Done. Quick test: .\scripts\test_record.ps1 -Seconds 20   Status: .\scripts\status.ps1" -ForegroundColor Green

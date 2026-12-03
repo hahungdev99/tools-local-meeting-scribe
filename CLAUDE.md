@@ -1,21 +1,33 @@
 # CLAUDE.md
 
-Windows-only tool that auto-records Microsoft Teams (desktop app) meetings, transcribes them locally with faster-whisper, and asks Claude Code (`claude -p`) to write an HTML recap. User-facing docs are Vietnamese (README.md).
+Windows-only tool that auto-records Microsoft Teams (desktop app) meetings, transcribes them locally with faster-whisper, and asks Claude Code (`claude -p`) to write the recap. Output for the user is ONE html per meeting. User-facing docs are Vietnamese (README.md).
 
 ## Layout
-- `meeting_recorder.py`: single-file app. Sections: meeting detection (pycaw Core Audio sessions of Teams processes, fallback = mic ConsentStore registry), recording (PyAudioWPatch WASAPI loopback + mic → 2 WAVs, `SilenceKeeper` plays silence so loopback keeps a timeline), transcription (faster-whisper, CUDA float16 → CPU int8 fallback, hallucination filter), recap (`claude -p` via subprocess, Markdown → HTML), `watch()` main loop.
-- `scripts/*.ps1`: install, register Scheduled Task "Teams Meeting Recorder" (logon + every 5 min, IgnoreNew), test, recap, restart, uninstall. Scripts resolve the repo root from `$PSScriptRoot`, so the repo can live anywhere.
+- `meeting_recorder.py`: single-file app.
+  - Detection: pycaw Core Audio sessions of Teams processes, fallback = mic ConsentStore registry.
+  - Recording: `Session` → `TrackWriter` per track (speaker loopback, mic) writes `chunk_NNN_<kind>.wav` of `CHUNK_SEC`, rotating between buffer reads (no gap). `SilenceKeeper` keeps loopback timeline continuous. On rotation `on_chunk` enqueues a job.
+  - Worker: single thread `worker_loop` consumes `_jobs` (`chunk` → `transcribe_chunk`, `finalize` → `finalize_session`). Model loaded lazily, freed when queue empty and not recording.
+  - `transcribe_chunk` writes `chunk_*.json` (absolute timestamps = sum of earlier chunk durations of same track) or `chunk_*.err` (attempt count, traceback); max `MAX_ATTEMPTS`.
+  - `finalize_session` is idempotent: reuses chunk JSON, transcribes missing ones, writes `transcript.md`, runs recap, writes html (path stored in `session.json` and reused), sets status `done | partial | recap_failed`.
+  - On watcher start: `pending_sessions()` (non-terminal status, < MAX_ATTEMPTS finalizes) are re-queued; `cleanup_audio()` every 6h deletes WAVs of `done` sessions older than `AUDIO_KEEP_DAYS`.
+- `scripts/*.ps1`: install, register_task (task "Teams Meeting Recorder", logon + every 5 min, IgnoreNew), status, test_record, reprocess, restart, uninstall. Resolve repo root from `$PSScriptRoot`; honor `MR_HOME`.
+
+## Storage layout
+- `MR_OUT_DIR` (default `~/Documents/MeetingNotes`)`/YYYY/MM/DD/Recap_<YYYY-MM-DD_HHMM>.html`: only html here.
+- `MR_HOME` (default repo dir)`/data/YYYY/MM/DD/<YYYY-MM-DD_HHMMSS>/`: `session.json`, `session.log`, chunk wav/json/err, `transcript.md`.
+- `MR_HOME/logs/YYYY/MM/recorder_YYYY-MM-DD.log` (`DailyFileHandler`). Use `slog()` for session events (writes both logs).
 
 ## Conventions / constraints
 - Always launch Python via `python -c "runpy.run_path(...)"`, not `python script.py`: Kaspersky blocks audio devices for script-path launches.
 - `av` must stay pinned at 18.1.1 (PyAV 19 breaks faster-whisper 1.2.1). Versions in `requirements*.txt` are the tested set.
-- Config via env vars: `MR_HOME` (audio/ + recorder.log, default repo dir), `MR_OUT_DIR` (default `~/Documents/MeetingNotes`), `MR_LANG` (vi), `MR_MODEL` (large-v3), `MR_KEEP_AUDIO`. `HF_HUB_OFFLINE=1` except with `--download`.
-- Output: `<OUT_DIR>/YYYY/MM/DD/Meeting_<stamp>.md` + `Recap_<stamp>.html`. Audio is deleted after transcription; kept only on failure.
+- Env config: `MR_HOME`, `MR_OUT_DIR`, `MR_LANG` (vi), `MR_MODEL` (large-v3), `MR_CHUNK_MIN` (10, min 1), `MR_AUDIO_KEEP_DAYS` (7; 0 delete on success; -1 keep). `HF_HUB_OFFLINE=1` except with `--download`.
+- Audio of failed/partial sessions is never auto-deleted.
 - Single instance enforced by mutex `Global\TeamsMeetingRecorder`.
 - Keep PowerShell scripts ASCII-only (Windows PowerShell 5.1 misreads UTF-8 without BOM).
-- Never commit `audio/`, `*.wav`, `recorder.log`, `.venv/`.
+- Never commit `data/`, `logs/`, `*.wav`, `.venv/`.
+- The user's older guide-based install lives at `%USERPROFILE%\MeetingRecorder` (task currently disabled); README clones this repo to `%USERPROFILE%\MeetingScribe` to avoid clashing. Do not start the recorder/installer on this machine without the user's explicit OK.
 
 ## Commands
 - Install: `powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1 [-RegisterTask] [-Gpu|-Cpu] [-SkipModel]`
-- Test: `.\scripts\test_record.ps1 -Seconds 20`; syntax check: `python -m py_compile meeting_recorder.py`
-- No automated test suite yet (hardware/audio-dependent).
+- Status: `.\scripts\status.ps1`; test: `.\scripts\test_record.ps1 -Seconds 20`; retry a meeting: `.\scripts\reprocess.ps1 <data dir>`
+- Syntax check: `python -m py_compile meeting_recorder.py`. No automated test suite (hardware/audio-dependent); pipeline logic can be exercised offline with synthetic WAV chunks and a stubbed `transcribe_file`/`make_recap`.

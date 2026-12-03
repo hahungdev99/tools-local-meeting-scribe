@@ -12,3 +12,7 @@ recorder.log
 # Local tooling
 .memsearch/
 .claude/settings.local.json
+
+# Meeting data and logs (audio, transcripts) - stay on this machine
+data/
+logs/

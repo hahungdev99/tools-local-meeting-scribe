@@ -22,5 +22,5 @@ Register-ScheduledTask -TaskName "Teams Meeting Recorder" -Action $act -Trigger 
         -Description "Tu ghi am + chep loi cuoc hop Teams (local Whisper) + Claude recap" -Force | Out-Null
 Start-ScheduledTask "Teams Meeting Recorder"
 Start-Sleep 5
-Write-Host "Scheduled task registered. Last log lines:" -ForegroundColor Green
-if (Test-Path "$root\recorder.log") { Get-Content "$root\recorder.log" -Tail 2 }
+Write-Host "Scheduled task registered." -ForegroundColor Green
+& (Join-Path $PSScriptRoot "status.ps1") -Lines 3
