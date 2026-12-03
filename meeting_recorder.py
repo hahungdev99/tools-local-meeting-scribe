@@ -1108,6 +1108,7 @@ def supervise(argv):
         log.info("another supervisor is running, exit"); return
     child = ["meeting_recorder.py"] + [a for a in argv[1:] if a != "--supervise"]
     log.info("supervisor started (pid=%s)", os.getpid())
+    fast_fails = 0
     while not _shutdown.is_set():
         t0 = time.time()
         try:
@@ -1117,8 +1118,10 @@ def supervise(argv):
         except Exception as e:
             log.error("supervisor could not start watcher: %s", e); rc = None
         ran = time.time() - t0
-        log.warning("watcher exited (rc=%s after %.0fs) -> restart", rc, ran)
-        _shutdown.wait(10 if ran > 120 else 60)  # back off if it dies right away
+        fast_fails = fast_fails + 1 if ran < 120 else 0
+        delay = 10 if fast_fails < 3 else 60  # back off only if it keeps dying right away
+        log.warning("watcher exited (rc=%s after %.0fs) -> restart in %ds", rc, ran, delay)
+        _shutdown.wait(delay)
 
 
 def test(seconds):

@@ -172,19 +172,15 @@ scripts\status.cmd
 
 ### 4. Test thủ công
 
-Phát một video có tiếng nói hoặc tự nói vào mic. Test nhanh 20 giây:
+Phát một video có tiếng nói hoặc tự nói vào mic, rồi chạy **selftest**: ghi thử **đúng như chế độ chạy nền** (một task tạm trong Task Scheduler, tự xóa sau khi xong). Ví dụ ghi 5 phút, cắt mỗi 2 phút, sẽ ra 3 đoạn: hai đoạn đầu được chép lời ngay trong lúc đang ghi, Claude chỉ chạy sau khi hết 5 phút.
 
 ```
-scripts\test_record.cmd 20
+scripts\selftest.cmd 300 2
 ```
 
-Test luồng song song: ghi 5 phút, cắt mỗi 2 phút, sẽ ra 3 đoạn. Hai đoạn đầu được chép lời **ngay trong lúc đang ghi**, Claude chỉ chạy sau khi hết 5 phút:
+Kết quả in ra gồm: các luồng đã ghi được (speaker, mic), trạng thái, đường dẫn file HTML và thư mục dữ liệu, cuối cùng là `SELF-TEST PASSED` hoặc `FAILED`.
 
-```
-scripts\test_record.cmd 300 2
-```
-
-Lệnh in tiến độ mỗi 5 giây, cuối cùng in trạng thái, đường dẫn file HTML và thư mục dữ liệu.
+Ngoài ra có `scripts\test_record.cmd 300 2`: ghi ngay trong cửa sổ cmd và in tiến độ mỗi 5 giây. **Trên máy có Kaspersky, cách này bị chặn mic/loa** (`[Errno -9996]`) vì Kaspersky chặn Python mở thiết bị âm thanh khi được khởi chạy từ file `.cmd`. Chế độ chạy nền và `selftest.cmd` không bị ảnh hưởng.
 
 ### 5. Test với cuộc họp thật
 
@@ -246,7 +242,7 @@ Sau khi cài, **không cần làm gì**: cứ họp bằng Teams desktop, file H
 | Việc | Lệnh (cmd, trong thư mục cài) |
 |---|---|
 | Kiểm tra sức khỏe, cuộc họp gần nhất, log hôm nay | `scripts\status.cmd` |
-| Ghi thử N giây, cắt mỗi M phút | `scripts\test_record.cmd 300 2` |
+| Ghi thử N giây, cắt mỗi M phút (giống chế độ chạy nền) | `scripts\selftest.cmd 300 2` |
 | Xử lý lại một cuộc họp (thử lại đoạn lỗi, viết lại biên bản) | `scripts\reprocess.cmd "data\2026\12\03\2026-12-03_150312"` |
 | Khởi động lại sau khi sửa `settings.ini` | `scripts\restart.cmd` |
 | Đổi số phút cắt cho chạy nền (ví dụ sau khi test xong 2 phút) | `scripts\register_task.cmd 10` |
@@ -266,7 +262,7 @@ meeting_recorder.py --recap X.md    # tạo biên bản cho một transcript .md
 setup_tool.py register | unregister | start | stop | restart | status | set KEY VALUE | uninstall
 ```
 
-> Máy có Kaspersky: chạy `python meeting_recorder.py` trực tiếp có thể bị chặn mic/loa (`[Errno -9996]`). Các file `.cmd` và autostart đều chạy qua `python -c "runpy..."` để tránh việc này. Tốt nhất xin IT thêm ngoại lệ cho `.venv\Scripts\pythonw.exe`.
+> **Máy có Kaspersky** (đã kiểm tra thực tế): Python bị chặn mở mic/loa (`[Errno -9996] Invalid device`) khi chạy dạng `python meeting_recorder.py`, **hoặc khi được khởi chạy từ file `.cmd`/`.bat`**. Chế độ chạy nền (Task Scheduler gọi thẳng `pythonw -c "runpy..."`) **không bị chặn**, nên ghi âm tự động vẫn hoạt động; để thử, dùng `selftest.cmd`. Cách bền vững là xin IT thêm ngoại lệ cho `.venv\Scripts\python.exe` và `pythonw.exe`.
 
 ### Trạng thái một cuộc họp (`session.json` → `status`)
 
@@ -307,7 +303,8 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 | `status.cmd` báo `autostart: none` hoặc `(DISABLED)` | Chưa đăng ký, hoặc task bị tắt | `scripts\register_task.cmd` |
 | `0 recorder process(es) running` | Tiến trình bị tắt | `scripts\restart.cmd`; xem log hôm nay |
 | Không có `meeting detected` dù đã họp | Họp bằng Teams trên trình duyệt | Dùng app Teams desktop |
-| `[Errno -9996] Invalid device` | Phần mềm bảo mật chặn Python mở mic/loa | Dùng các file `.cmd` (đã chạy qua `runpy`); xin IT ngoại lệ cho `pythonw.exe` |
+| `test_record.cmd`: `[Errno -9996] Invalid device` | Kaspersky chặn Python mở mic/loa khi khởi chạy từ file `.cmd` | Dùng `selftest.cmd` (chạy như chế độ nền); xin IT ngoại lệ cho `python.exe`/`pythonw.exe` trong `.venv` |
+| `selftest.cmd` báo `FAIL: no recording was created` | Chế độ chạy nền cũng bị chặn mic/loa | Xem log hôm nay (`status.cmd`); bắt buộc xin IT ngoại lệ |
 | `install.cmd`: `Python 3.10+ not found` | Chưa cài Python hoặc chưa thêm vào PATH | Cài lại Python, tick "Add python.exe to PATH" |
 | `pip` lỗi kết nối khi cài | Mạng công ty chặn/proxy | Đặt `set HTTPS_PROXY=http://proxy:port` rồi chạy lại `install.cmd` |
 | `unexpected keyword argument 'metadata_errors'` | PyAV quá mới | `.venv\Scripts\python.exe -m pip install av==18.1.1` |
@@ -364,7 +361,7 @@ settings.example.ini     # mẫu cấu hình (installer copy thành settings.ini
 requirements.txt         # thư viện đã khóa phiên bản
 requirements-gpu.txt     # thư viện CUDA (chỉ máy có GPU NVIDIA)
 scripts\                 # chạy bằng cmd.exe, không cần PowerShell
-  install.cmd  register_task.cmd  status.cmd  test_record.cmd
+  install.cmd  register_task.cmd  status.cmd  selftest.cmd  test_record.cmd
   reprocess.cmd  restart.cmd  uninstall.cmd  _python.cmd (nội bộ)
 data\  logs\  settings.ini  .venv\     # tạo khi chạy, không commit
 ```

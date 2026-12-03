@@ -94,7 +94,7 @@ if "%TASK%"=="1" (
 echo.
 echo Done.
 echo   Status : scripts\status.cmd
-echo   Test   : scripts\test_record.cmd 300 2      ^(record 5 min, cut every 2 min^)
+echo   Test   : scripts\selftest.cmd 300 2         ^(record 5 min like the background mode^)
 endlocal
 exit /b 0
 
