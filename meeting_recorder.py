@@ -151,6 +151,9 @@ RECAP_RETRY_SEC = 3600     # retry failed recaps every hour while idle ...
 RECAP_RETRY_DAYS = 3       # ... for this many days after the meeting
 MAX_MEETING_SEC = 4 * 3600  # a meeting is cut (and a new one started) after 4 h
 SILENCE_END_SEC = 15 * 60    # both tracks completely silent this long -> the meeting is ended
+STORE_RATE = 16000          # WAV chunks are saved as 16 kHz mono
+DISK_WARN_GB = 2.0         # free space below this while recording -> clean old audio + warn
+DISK_STOP_GB = 0.5         # below this a meeting is stopped (kept) / not started
 SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
@@ -587,6 +590,15 @@ class TrackWriter(threading.Thread):
         self.last_path = None
         self.ch = max(1, min(2, int(device["maxInputChannels"])))
         self.rate = int(device["defaultSampleRate"])
+        # Saved as 16 kHz mono, what Whisper uses anyway (48 kHz stereo took ~0.7 GB per hour
+        # per track). PyAV (already a faster-whisper dependency) resamples with a proper filter.
+        self.out_rate, self.out_ch, self._rs = self.rate, self.ch, None
+        try:
+            import av
+            self._rs = av.AudioResampler(format="s16", layout="mono", rate=STORE_RATE)
+            self.out_rate, self.out_ch = STORE_RATE, 1
+        except Exception as e:
+            log.warning("resampler unavailable (%s): saving %d Hz %d ch", e, self.rate, self.ch)
         self.frames = 1024
         self.chunk_frames = CHUNK_SEC * self.rate
         self.stop_evt = threading.Event()
@@ -600,8 +612,19 @@ class TrackWriter(threading.Thread):
     def _open(self, idx):
         self.last_path = chunk_path(self.sess_dir, idx, self.kind)
         wf = wave.open(self.last_path, "wb")
-        wf.setnchannels(self.ch); wf.setsampwidth(2); wf.setframerate(self.rate)
+        wf.setnchannels(getattr(self, "out_ch", self.ch)); wf.setsampwidth(2)
+        wf.setframerate(getattr(self, "out_rate", self.rate))
         return wf
+
+    def _convert(self, data):
+        rs = getattr(self, "_rs", None)
+        if rs is None or not data:
+            return data
+        import av, numpy as np
+        f = av.AudioFrame.from_ndarray(np.frombuffer(data, np.int16).reshape(1, -1), format="s16",
+                                       layout="stereo" if self.ch == 2 else "mono")
+        f.sample_rate = self.rate
+        return b"".join(o.to_ndarray().tobytes() for o in rs.resample(f))
 
     def run(self):
         import numpy as np
@@ -617,7 +640,7 @@ class TrackWriter(threading.Thread):
                 if data and int(np.abs(np.frombuffer(data, np.int16).astype(np.int32)).max()) >= SOUND_PEAK:
                     self.last_sound = time.time()
                     self.heard_sound = True
-                wf.writeframes(data)
+                wf.writeframes(self._convert(data))
                 written += self.frames
                 if written >= self.chunk_frames:
                     wf.close()
@@ -704,6 +727,11 @@ WARN_TEXT = {
     "mic_silent": "Teams đang nhận tiếng từ mic của bạn nhưng trình ghi âm KHÔNG thu được gì: lời của bạn có "
                   "thể bị thiếu trong biên bản.\n\nThử: trong Teams > Cài đặt > Thiết bị, chọn mic \"Default\". "
                   + MIC_HELP,
+    "disk_no_start": "Ổ đĩa ĐẦY (còn dưới 0,5 GB): KHÔNG ghi được cuộc họp này.\n\nHãy dọn bớt file trên ổ đĩa.",
+    "disk_low": "Ổ đĩa sắp đầy (còn dưới 2 GB). Chương trình đã xóa bớt audio cũ; nếu vẫn đầy, cuộc họp sẽ "
+                "dừng ghi khi còn dưới 0,5 GB.\n\nHãy dọn bớt file trên ổ đĩa.",
+    "disk_full": "Ổ đĩa ĐẦY (còn dưới 0,5 GB): đã DỪNG ghi âm, phần đã ghi vẫn được giữ và sẽ có biên bản.\n\n"
+                 "Hãy dọn bớt file trên ổ đĩa để các cuộc họp sau được ghi.",
     "cannot_start": "Đang họp Teams nhưng KHÔNG ghi âm được (không mở được mic lẫn loa).\n\n" + MIC_HELP +
                     "\n\nNếu máy có Kaspersky: nhờ IT thêm ngoại lệ cho thư mục cài MeetingScribe.",
 }
@@ -1862,6 +1890,13 @@ def skip_session(sess):
           "Cuộc họp sau sẽ được ghi bình thường.", 0x40, defer=False)
 
 
+def disk_free_gb():
+    try:
+        return shutil.disk_usage(BASE_DIR).free / 1e9
+    except OSError:
+        return 1e9
+
+
 def check_silent_tracks(sess):
     """Teams' own meters show sound on a flow while our track of that flow has heard nothing
     for WRONG_DEVICE_POLLS polls in a row: we are recording the wrong device -> tell the user
@@ -1927,7 +1962,8 @@ def watch():
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
     last_poll = time.time()
-    silence_block = skip_block = start_warned = False
+    silence_block = skip_block = start_warned = disk_warned = False
+    last_disk = 0
     start_fails = 0
     last_active = now()
     while not _shutdown.is_set():
@@ -2003,7 +2039,15 @@ def watch():
             elif sess is None:                                   # idle
                 on_cnt = on_cnt + 1 if active else 0
                 if not active:
-                    start_fails, start_warned = 0, False
+                    start_fails, start_warned, disk_warned = 0, False, False
+                if on_cnt >= START_AFTER_POLLS and disk_free_gb() < DISK_STOP_GB:
+                    cleanup_audio()
+                    if disk_free_gb() < DISK_STOP_GB:
+                        if not disk_warned:
+                            disk_warned = True
+                            log.warning("disk full (%.2f GB free): meeting not recorded", disk_free_gb())
+                            popup(WARN_TEXT["disk_no_start"], 0x30, defer=False)
+                        on_cnt = 0
                 if on_cnt >= START_AFTER_POLLS:
                     try:
                         sess = Session(on_chunk=enqueue_chunk)
@@ -2065,6 +2109,19 @@ def watch():
                     last_clean = 0  # check the audio size cap right after each meeting
             if sess is not None and sess.pa is not None and sess.paused_at is None:
                 check_silent_tracks(sess)
+                if t - last_disk > 60:                         # free space, once a minute
+                    last_disk = t
+                    free = disk_free_gb()
+                    if free < DISK_WARN_GB:
+                        cleanup_audio()
+                        free = disk_free_gb()
+                    if free < DISK_STOP_GB:
+                        slog(sess.dir, logging.ERROR, "disk full (%.2f GB free) -> recording stopped", free)
+                        sess.warn_user("disk_full")
+                        end_session(sess)
+                        sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
+                    elif free < DISK_WARN_GB:
+                        sess.warn_user("disk_low", f"{free:.1f} GB free")
             loop_errors = 0
         except Exception:
             loop_errors += 1
