@@ -125,7 +125,8 @@ def _num(key, env, default, cli=None, lo=None, cast=float):
 
 BASE_DIR = _cfg("home", "MR_HOME", _SCRIPT_DIR)
 OUT_DIR = _cfg("out_dir", "MR_OUT_DIR", os.path.join(HOME, "Documents", "MeetingNotes"))  # only .html
-SKIP_FLAG = os.path.join(BASE_DIR, "skip_meeting.flag")  # written by the Desktop "skip" shortcut
+SKIP_FLAG = os.path.join(BASE_DIR, "skip_meeting.flag")
+RETRY_FLAG = os.path.join(BASE_DIR, "retry_recaps.flag")  # Desktop "Tao lai bien ban loi" / token renewed  # written by the Desktop "skip" shortcut
 DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session logs
 LOG_DIR = os.path.join(BASE_DIR, "logs")    # daily app logs
 LANGUAGE = _cfg("language", "MR_LANG", "auto").strip().lower() or "auto"
@@ -1791,13 +1792,15 @@ def notify(status, html_path, when):
     if status == "gave_up":
         text = (f"Cuộc họp {when}: sau {RECAP_RETRY_DAYS} ngày thử lại vẫn KHÔNG tạo được biên bản "
                 "(Claude lỗi đăng nhập / hết lượt / mất mạng). File hiện chỉ có transcript.\n\n"
-                "Sau khi sửa Claude, chạy scripts\\reprocess.cmd để tạo lại.\n\nMở file transcript ngay?")
+                "Bấm đúp \"Gia han dang nhap Claude\" trên Desktop: xong là biên bản tự được tạo lại.\n\n"
+                "Mở file transcript ngay?")
         flags = 0x04 | 0x30
     elif status == "recap_failed":
         text = (f"Cuộc họp {when}: đã có transcript nhưng CHƯA tạo được biên bản "
                 "(Claude chưa đăng nhập, hết hạn đăng nhập hoặc mất mạng).\n\n"
-                f"Chương trình sẽ tự thử lại mỗi giờ trong {RECAP_RETRY_DAYS} ngày. Nếu vẫn lỗi: bấm đúp "
-                "CAI_DAT.cmd trong thư mục cài và chọn Y ở bước token.\n\nMở file transcript ngay?")
+                "Chương trình sẽ tự thử lại (mỗi giờ trong 3 ngày đầu, sau đó mỗi ngày, tới 30 ngày). "
+                "Nếu vẫn lỗi: bấm đúp \"Gia han dang nhap Claude\" trên Desktop; xong là biên bản "
+                "tự được tạo lại.\n\nMở file transcript ngay?")
         flags = 0x04 | 0x30  # MB_YESNO | MB_ICONWARNING
     else:
         # "recap ready" notices are collected and shown together once no call is going on
@@ -2230,8 +2233,9 @@ def finalize_session(sess_dir, force=False):
     warnings = []
     if merged and recap is None:
         warnings.append("Chưa tạo được biên bản tự động (Claude lỗi hoặc chưa đăng nhập). "
-                        "Transcript đầy đủ ở bên dưới. Script sẽ tự thử lại khi khởi động lại; "
-                        "hoặc chạy scripts\\reprocess.cmd với thư mục dữ liệu ở cuối trang.")
+                        "Transcript đầy đủ ở bên dưới. Chương trình tự thử lại (mỗi giờ trong 3 ngày đầu, "
+                        "sau đó mỗi ngày, tới 30 ngày). Muốn tạo lại ngay: bấm đúp \"Gia han dang nhap Claude\" "
+                        "(nếu đăng nhập hết hạn) hoặc \"Tao lai bien ban loi\" trên Desktop.")
     if failed:
         warnings.append("Một số đoạn ghi âm bị lỗi chép lời nên biên bản có thể thiếu: "
                         + "; ".join(failed) + ". Audio vẫn được giữ trong thư mục dữ liệu.")
@@ -2970,6 +2974,12 @@ def watch():
             except Exception:
                 log.exception("cleanup failed")
             last_clean = t
+        if os.path.exists(RETRY_FLAG):
+            try:
+                os.remove(RETRY_FLAG)
+                requeue_failed_recaps("requested by the user")
+            except Exception:
+                log.exception("retry request failed")
         if t - last_retry > RECAP_RETRY_SEC and sess is None and _jobs.unfinished_tasks == 0:
             try:
                 retry_failed_recaps()

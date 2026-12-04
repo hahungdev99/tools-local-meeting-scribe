@@ -19,3 +19,4 @@ logs/
 
 # Local settings (copied from settings.example.ini by the installer)
 settings.ini
+*.flag

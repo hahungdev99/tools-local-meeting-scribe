@@ -444,6 +444,16 @@ def status(lines=15):
 SHORTCUT_FOLDER = "Bien ban cuoc hop.url"
 SHORTCUT_STATUS = "Kiem tra ghi am cuoc hop.cmd"
 SHORTCUT_SKIP = "Bo qua cuoc hop nay (khong ghi am).cmd"
+SHORTCUT_TOKEN = "Gia han dang nhap Claude.cmd"
+SHORTCUT_RETRY = "Tao lai bien ban loi.cmd"
+
+
+def request_recap_retry():
+    """Ask the running recorder to re-create every failed recap of the last 30 days now."""
+    flag = os.path.join(base_dir(), "retry_recaps.flag")
+    with open(flag, "w", encoding="utf-8") as f:
+        f.write(datetime.datetime.now().isoformat(timespec="seconds"))
+    return flag
 
 
 def desktop_dir():
@@ -470,8 +480,9 @@ def shortcuts(create=True):
     desk = desktop_dir()
     folder_lnk, status_lnk = os.path.join(desk, SHORTCUT_FOLDER), os.path.join(desk, SHORTCUT_STATUS)
     skip_lnk = os.path.join(desk, SHORTCUT_SKIP)
+    token_lnk, retry_lnk = os.path.join(desk, SHORTCUT_TOKEN), os.path.join(desk, SHORTCUT_RETRY)
     if not create:
-        for p in (folder_lnk, status_lnk, skip_lnk):
+        for p in (folder_lnk, status_lnk, skip_lnk, token_lnk, retry_lnk):
             if os.path.exists(p):
                 os.remove(p); print(f"removed {p}")
         return
@@ -501,7 +512,11 @@ def shortcuts(create=True):
                 "echo  - neu chua vao hop: cuoc hop bat dau trong 5 phut toi se duoc bo qua\n"
                 "echo Trinh ghi am se hien thong bao xac nhan trong vai giay.\n"
                 "echo.\n\"%SystemRoot%\\System32\\timeout.exe\" /t 10\n")
-    print(f"Desktop shortcuts: {folder_lnk}\n                   {status_lnk}\n                   {skip_lnk}")
+    for lnk, script in ((token_lnk, "gia_han_token.cmd"), (retry_lnk, "tao_lai_bien_ban.cmd")):
+        with open(lnk, "w", encoding="ascii", errors="replace", newline="\r\n") as f:
+            f.write(f'@echo off\ncall "{os.path.join(ROOT, "scripts", script)}"\n')
+    print(f"Desktop shortcuts: {folder_lnk}\n                   {status_lnk}\n                   {skip_lnk}"
+          f"\n                   {token_lnk}\n                   {retry_lnk}")
 
 
 def check_token(token, claude=None):
@@ -542,8 +557,10 @@ def set_token(token):
     # setup-token tokens are valid for one year (Claude Code docs); remember when it was made
     _run(["setx", "CLAUDE_CODE_OAUTH_TOKEN_CREATED", datetime.date.today().isoformat()])
     print("Token OK: Claude tra loi duoc. Da luu token dai han (CLAUDE_CODE_OAUTH_TOKEN).")
+    request_recap_retry()  # Claude works again: re-create the recaps that failed
     if task_exists() or run_key_value():
         stop(); start()
+    print("Cac bien ban bi loi trong 30 ngay qua se duoc tao lai trong vai phut.")
     return 0
 
 
@@ -594,6 +611,11 @@ def main(argv):
         set_setting(argv[2], argv[3])
     elif cmd == "shortcuts":
         shortcuts()
+    elif cmd == "retry-recaps":
+        request_recap_retry()
+        print("Da yeu cau tao lai cac bien ban bi loi trong 30 ngay qua.")
+        print("Trinh ghi am se xu ly trong vai phut (khi khong co cuoc hop); xem ket qua trong")
+        print('"Danh sach cuoc hop" (loi tat "Bien ban cuoc hop" tren Desktop).')
     elif cmd == "set-token" and len(argv) >= 3:
         sys.exit(set_token(argv[2]))
     elif cmd == "ensure-settings":
