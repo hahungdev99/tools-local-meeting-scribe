@@ -155,6 +155,7 @@ SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise fl
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
 BROKEN_POPUP_SEC = 60      # devices lost mid-meeting this long -> tell the user
+WRONG_DEVICE_POLLS = 10    # ~30 s of Teams sound while our track hears nothing -> warn
 NO_AUDIO_MIN_SEC = 600     # a meeting this long with no sound at all is a capture problem
 SKIP_FLAG_MAX_AGE = 300    # a skip request made before a meeting applies to one starting within 5 min
 MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
@@ -361,9 +362,9 @@ def _is_teams_proc(pid):
     return False
 
 
-def _teams_sessions(flows=(0, 1)):
-    """Yield (flow, IAudioSessionControl2) of every ACTIVE Teams audio session.
-    flow 0 = render (speaker), 1 = capture (mic)."""
+def _teams_sessions(flows=(0, 1), with_device=False):
+    """Yield (flow, IAudioSessionControl2) of every ACTIVE Teams audio session
+    ((flow, ctl, IMMDevice) with with_device). flow 0 = render (speaker), 1 = capture (mic)."""
     global _com_ready
     import comtypes
     from pycaw.pycaw import IAudioSessionManager2, IAudioSessionControl2
@@ -377,7 +378,8 @@ def _teams_sessions(flows=(0, 1)):
     for flow in flows:
         coll = enum.EnumAudioEndpoints(flow, 1)  # DEVICE_STATE_ACTIVE
         for i in range(coll.GetCount()):
-            unk = coll.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
+            dev = coll.Item(i)
+            unk = dev.Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
             mgr = unk.QueryInterface(IAudioSessionManager2)  # proper AddRef (cast() double-frees)
             se = mgr.GetSessionEnumerator()
             for j in range(se.GetCount()):
@@ -386,7 +388,7 @@ def _teams_sessions(flows=(0, 1)):
                     continue
                 pid = ctl.GetProcessId()
                 if pid and pid != me and _is_teams_proc(pid):
-                    yield flow, ctl
+                    yield (flow, ctl, dev) if with_device else (flow, ctl)
 
 
 def teams_audio_active():
@@ -401,12 +403,92 @@ def teams_output_peak():
     """Loudest current output level (0..1) of Teams' speaker sessions: > 0 while someone talks."""
     from pycaw.pycaw import IAudioMeterInformation
     peak = 0.0
-    for _flow, ctl in _teams_sessions(flows=(0,)):
+    for _flow, ctl in _teams_sessions(flows=(0,)):  # noqa: B007
         try:
             peak = max(peak, ctl.QueryInterface(IAudioMeterInformation).GetPeakValue())
         except Exception:
             pass
     return peak
+
+
+def teams_endpoints():
+    """{flow: {endpoint_id: (friendly_name, peak)}} of the speaker (0) / mic (1) endpoints on
+    which Teams has an ACTIVE session: the devices the call really uses (a Bluetooth headset
+    in hands-free mode or a device chosen in Teams' settings, not necessarily Windows' default)."""
+    from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+    out = {0: {}, 1: {}}
+    for flow, ctl, dev in _teams_sessions(with_device=True):
+        try:
+            did = dev.GetId()
+            try:
+                peak = ctl.QueryInterface(IAudioMeterInformation).GetPeakValue()
+            except Exception:
+                peak = 0.0
+            name, old = out[flow].get(did, (None, 0.0))
+            out[flow][did] = (name or AudioUtilities.CreateDevice(dev).FriendlyName, max(old, peak))
+        except Exception:
+            continue
+    return out
+
+
+def default_endpoints():
+    """{flow: (endpoint_id, friendly_name)} of Windows' default (console) speaker / mic."""
+    import comtypes
+    from pycaw.pycaw import AudioUtilities
+    from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+    from pycaw.constants import CLSID_MMDeviceEnumerator
+    if not getattr(_com_local, "ready", False):
+        try:
+            comtypes.CoInitialize()
+        except OSError:
+            pass
+        _com_local.ready = True
+    e = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator, comtypes.CLSCTX_INPROC_SERVER)
+    out = {}
+    for flow in (0, 1):
+        try:
+            d = e.GetDefaultAudioEndpoint(flow, 0)
+            out[flow] = (d.GetId(), AudioUtilities.CreateDevice(d).FriendlyName)
+        except Exception:
+            out[flow] = None
+    return out
+
+
+def choose_endpoints(current=None):
+    """{flow: (endpoint_id, name, source)} to record: the endpoint Teams uses (source "Teams"),
+    else Windows' default ("default"). When Teams has no active session on a flow (e.g. the mic
+    while muted) the CURRENT device is kept, so muting does not flip the recorded mic."""
+    current = current or {}
+    try:
+        teams = teams_endpoints()
+    except Exception:
+        teams = {0: {}, 1: {}}
+    try:
+        defaults = default_endpoints()
+    except Exception:
+        defaults = {0: None, 1: None}
+    out = {}
+    for flow in (0, 1):
+        cands = teams.get(flow) or {}
+        cur = current.get(flow)
+        if cands:
+            if cur and cur[0] in cands:            # still used by Teams: keep it (no flapping)
+                out[flow] = cur
+                continue
+            d = defaults.get(flow)
+            if d and d[0] in cands and len(cands) > 1 and \
+                    cands[d[0]][1] >= max(pk for _n, pk in cands.values()):
+                did = d[0]
+            else:                                   # loudest Teams endpoint (the call, not a ring)
+                did = max(cands, key=lambda k: cands[k][1])
+            out[flow] = (did, cands[did][0], "Teams")
+        elif cur and cur[2] == "Teams":              # Teams idle on this flow (muted mic): keep
+            out[flow] = cur
+        elif defaults.get(flow):                       # follow Windows' default (headset plugged)
+            out[flow] = (defaults[flow][0], defaults[flow][1], "default")
+        else:
+            out[flow] = None
+    return out
 
 
 def teams_window_titles():
@@ -509,6 +591,7 @@ class TrackWriter(threading.Thread):
         self.chunk_frames = CHUNK_SEC * self.rate
         self.stop_evt = threading.Event()
         self.last_sound = time.time()
+        self.heard_sound = False  # any real sound in this part (for the "wrong device" check)
         self.stream = pa.open(format=pyaudio.paInt16, channels=self.ch,
                               rate=self.rate, input=True, frames_per_buffer=self.frames,
                               input_device_index=device["index"])
@@ -533,6 +616,7 @@ class TrackWriter(threading.Thread):
                     break
                 if data and int(np.abs(np.frombuffer(data, np.int16).astype(np.int32)).max()) >= SOUND_PEAK:
                     self.last_sound = time.time()
+                    self.heard_sound = True
                 wf.writeframes(data)
                 written += self.frames
                 if written >= self.chunk_frames:
@@ -614,6 +698,12 @@ WARN_TEXT = {
                   "biên bản.\n\nThử rút/cắm lại tai nghe hoặc chọn lại loa trong Windows.",
     "broken": "Thiết bị âm thanh bị mất từ hơn 1 phút và chưa mở lại được: cuộc họp đang KHÔNG được ghi.\n\n"
               "Thử cắm lại tai nghe / chọn lại loa và mic trong Windows. " + MIC_HELP,
+    "speaker_silent": "Teams đang có tiếng nói nhưng trình ghi âm KHÔNG thu được gì từ loa/tai nghe: lời "
+                      "người khác có thể bị thiếu trong biên bản.\n\nThử: trong Teams > Cài đặt > Thiết bị, chọn "
+                      "loa \"Default\"; hoặc rút/cắm lại tai nghe.",
+    "mic_silent": "Teams đang nhận tiếng từ mic của bạn nhưng trình ghi âm KHÔNG thu được gì: lời của bạn có "
+                  "thể bị thiếu trong biên bản.\n\nThử: trong Teams > Cài đặt > Thiết bị, chọn mic \"Default\". "
+                  + MIC_HELP,
     "cannot_start": "Đang họp Teams nhưng KHÔNG ghi âm được (không mở được mic lẫn loa).\n\n" + MIC_HELP +
                     "\n\nNếu máy có Kaspersky: nhờ IT thêm ngoại lệ cho thư mục cài MeetingScribe.",
 }
@@ -624,6 +714,20 @@ GAP_REASON = {"device_error": "thiết bị âm thanh bị lỗi hoặc bị rú
               "teams_dropped": "Teams mất âm thanh (rớt mạng, rời phòng rồi vào lại)",
               "restart": "chương trình bị dừng rồi tự chạy lại",
               "sleep": "máy tính ngủ (gập máy / Sleep / Hibernate)"}
+
+
+def _wasapi_by_name(pa, wasapi, chosen, fallback, output):
+    """PyAudio WASAPI device whose name is the chosen endpoint's friendly name (they match:
+    both come from the endpoint's PKEY_Device_FriendlyName); fallback = Windows default."""
+    if not chosen:
+        return fallback
+    for i in range(pa.get_device_count()):
+        d = pa.get_device_info_by_index(i)
+        if d.get("hostApi") != wasapi["index"] or d.get("isLoopbackDevice") or "[Loopback]" in d["name"]:
+            continue
+        if d["name"] == chosen[1] and (d["maxOutputChannels"] if output else d["maxInputChannels"]) > 0:
+            return d
+    return fallback
 
 
 class Session:
@@ -641,8 +745,10 @@ class Session:
         self.on_chunk = on_chunk
         self.pa, self.tracks, self.keeper, self.part_started = None, [], None, None
         self.device_ids = None
+        self.endpoints, self._pending_change = {}, None
         self._gap_from, self._gap_reason = None, None
         self._warned, self.broken_since = set(), None
+        self.wrong_device = {"speaker": 0, "mic": 0}
         if existing_dir:
             self._adopt(existing_dir)
             return
@@ -695,6 +801,9 @@ class Session:
             wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
             out_dev = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
             in_dev = pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+            chosen = choose_endpoints()
+            out_dev, in_dev = _wasapi_by_name(pa, wasapi, chosen.get(0), out_dev, output=True), \
+                _wasapi_by_name(pa, wasapi, chosen.get(1), in_dev, output=False)
             loop_dev = None
             for d in pa.get_loopback_device_info_generator():
                 if out_dev["name"] in d["name"]:
@@ -731,8 +840,11 @@ class Session:
         if "speaker" not in kinds:
             self.warn_user("no_speaker", out_dev["name"])
         self.device_ids = default_device_ids()
-        slog(self.dir, logging.INFO, "recording part from chunk %03d: out=%s | mic=%s | chunk=%ss",
-             start_idx, out_dev["name"], in_dev["name"], CHUNK_SEC)
+        self.endpoints = {f: c for f, c in chosen.items() if c and c[1] in (out_dev["name"], in_dev["name"])}
+        self._pending_change = None
+        src = {f: (c[2] if c else "default") for f, c in chosen.items()}
+        slog(self.dir, logging.INFO, "recording part from chunk %03d: out=%s [%s] | mic=%s [%s] | chunk=%ss",
+             start_idx, out_dev["name"], src.get(0), in_dev["name"], src.get(1), CHUNK_SEC)
 
     def start(self):
         if self.keeper:
@@ -815,8 +927,23 @@ class Session:
         return self.pa is not None and any(not t.is_alive() for t in self.tracks)
 
     def devices_changed(self):
-        """Windows' default speaker/mic is no longer the one being recorded."""
-        if self.pa is None or not self.device_ids:
+        """The device to record is no longer the one being recorded: Teams moved its call to
+        another speaker/mic (headset plugged, Bluetooth, changed in Teams), or Windows' default
+        changed while Teams' own endpoint is unknown. Must be seen on 2 polls in a row."""
+        if self.pa is None:
+            return False
+        if self.endpoints:
+            want = choose_endpoints(self.endpoints)
+            changed = tuple(sorted((f, c[0]) for f, c in want.items() if c and f in self.endpoints
+                                   and c[0] != self.endpoints[f][0]))
+            if not changed:
+                self._pending_change = None
+                return False
+            if self._pending_change == changed:
+                return True
+            self._pending_change = changed
+            return False
+        if not self.device_ids:
             return False
         cur = default_device_ids()
         return bool(cur) and all(cur) and cur != self.device_ids
@@ -1735,6 +1862,27 @@ def skip_session(sess):
           "Cuộc họp sau sẽ được ghi bình thường.", 0x40, defer=False)
 
 
+def check_silent_tracks(sess):
+    """Teams' own meters show sound on a flow while our track of that flow has heard nothing
+    for WRONG_DEVICE_POLLS polls in a row: we are recording the wrong device -> tell the user
+    during the meeting (after the device-following logic had its chance)."""
+    try:
+        eps = teams_endpoints()
+    except Exception:
+        return
+    tracks = {t.kind: t for t in sess.tracks}
+    for flow, kind in ((0, "speaker"), (1, "mic")):
+        t = tracks.get(kind)
+        if t is None or getattr(t, "heard_sound", True):
+            sess.wrong_device[kind] = 0
+            continue
+        teams_peak = max((pk for _n, pk in (eps.get(flow) or {}).values()), default=0.0)
+        if teams_peak > 0.05:
+            sess.wrong_device[kind] += 1
+            if sess.wrong_device[kind] >= WRONG_DEVICE_POLLS:
+                sess.warn_user(f"{kind}_silent", f"Teams peak {teams_peak:.2f}, track {t.name_} silent")
+
+
 def end_session(sess):
     """Meeting over for good: finalize (or discard a too-short call)."""
     rec = sess.finish()
@@ -1915,6 +2063,8 @@ def watch():
                     end_session(sess)
                     sess, on_cnt = None, 0
                     last_clean = 0  # check the audio size cap right after each meeting
+            if sess is not None and sess.pa is not None and sess.paused_at is None:
+                check_silent_tracks(sess)
             loop_errors = 0
         except Exception:
             loop_errors += 1
