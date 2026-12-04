@@ -158,6 +158,8 @@ STORE_RATE = 16000          # WAV chunks are saved as 16 kHz mono
 DISK_WARN_GB = 2.0         # free space below this while recording -> clean old audio + warn
 DISK_STOP_GB = 0.5         # below this a meeting is stopped (kept) / not started
 SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
+ECHO_WINDOW_SEC = 3.0      # mic text repeating speaker text within +-3 s = echo of the speakers
+ECHO_MIN_COVER = 0.6       # share of the mic segment's text found in the speaker text
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
 BROKEN_POPUP_SEC = 60      # devices lost mid-meeting this long -> tell the user
@@ -1237,6 +1239,44 @@ def transcribe_chunk(sess_dir, wav):
         return None
 
 
+def _norm_text(t):
+    return " ".join(re.sub(r"[^\w\s]", " ", t.lower()).split())
+
+
+def _covered(a, b):
+    """Share of text a found (in order) inside text b."""
+    import difflib
+    if not a:
+        return 0.0
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return sum(blk.size for blk in sm.get_matching_blocks()) / len(a)
+
+
+def drop_echo(sess_dir, segs, window=ECHO_WINDOW_SEC):
+    """Laptop speakers without a headset: the raw mic also picks up the remote voices, so the
+    same sentence shows up as "Người khác" AND "Tôi" (Claude then gives other people's tasks to
+    the user). A mic segment is dropped when its text is mostly contained in what the speaker
+    track said around the same time."""
+    other, me = SPEAKER_LABEL["speaker"], SPEAKER_LABEL["mic"]
+    spk = sorted((sg for sg in segs if sg[2] == other), key=lambda sg: sg[0])
+    if not spk:
+        return segs
+    kept, dropped = [], 0
+    for sg in segs:
+        if sg[2] != me:
+            kept.append(sg); continue
+        a = _norm_text(sg[3])
+        near = " ".join(_norm_text(x[3]) for x in spk
+                        if x[0] <= sg[1] + window and x[1] >= sg[0] - window)
+        short = len(a.split()) < 3
+        if near and a and (_covered(a, near) >= (0.9 if short else ECHO_MIN_COVER)):
+            dropped += 1; continue
+        kept.append(sg)
+    if dropped:
+        slog(sess_dir, logging.INFO, "%d mic segment(s) dropped as speaker echo (no headset?)", dropped)
+    return kept
+
+
 def drop_outside_meeting(sess_dir, segs, started, ended, gaps):
     """Drop speech recorded while Teams was NOT in the call: the ~30 s after leaving (audio
     keeps recording until the absence is confirmed), after the meeting end and inside gaps.
@@ -1596,6 +1636,7 @@ def finalize_session(sess_dir, force=False):
             audio[kind] += float(r.get("duration") or 0)
             peaks[kind].append(r.get("peak"))
     segs = drop_outside_meeting(sess_dir, segs, started, ended, m.get("gaps"))
+    segs = drop_echo(sess_dir, segs)
     merged = merge_segments(segs)
     free_model_if_idle()
     # chunks also hold the ~30 s recorded after leaving (dropped above): never report more
