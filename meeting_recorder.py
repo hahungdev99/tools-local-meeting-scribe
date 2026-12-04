@@ -154,7 +154,8 @@ POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
 STOP_AFTER_POLLS = 10      # ~30s without Teams audio before recording pauses
 RECAP_RETRY_SEC = 3600     # retry failed recaps every hour while idle ...
-RECAP_RETRY_DAYS = 3       # ... for this many days after the meeting
+RECAP_RETRY_DAYS = 30      # ... for this many days after the meeting (daily after RECAP_HOURLY_DAYS)
+RECAP_HOURLY_DAYS = 3
 MAX_MEETING_SEC = 4 * 3600  # a meeting is cut (and a new one started) after 4 h
 SILENCE_END_SEC = 15 * 60    # both tracks completely silent this long -> the meeting is ended
 STORE_RATE = 16000          # WAV chunks are saved as 16 kHz mono
@@ -1245,12 +1246,31 @@ _model = None
 _model_lock = threading.Lock()
 
 
+_force_cpu = False   # set after a CUDA error during transcription (small GPU, driver reset)
+
+
+def _is_gpu_error(e):
+    t = str(e).lower()
+    return any(k in t for k in ("cuda", "cublas", "cudnn", "out of memory", "device-side"))
+
+
 def get_model():
     global _model
     with _model_lock:
         if _model is None:
             add_cuda_dlls()
             from faster_whisper import WhisperModel
+            if _force_cpu:
+                name = MODEL
+                try:  # the turbo model keeps up on CPU; large-v3 does not
+                    _model = WhisperModel("large-v3-turbo", device="cpu", compute_type="int8",
+                                          cpu_threads=max(2, (os.cpu_count() or 4) // 2))
+                    name = "large-v3-turbo"
+                except Exception:
+                    _model = WhisperModel(MODEL, device="cpu", compute_type="int8",
+                                          cpu_threads=max(2, (os.cpu_count() or 4) // 2))
+                log.info("whisper %s on CPU (after a GPU error)", name)
+                return _model
             try:
                 _model = WhisperModel(MODEL, device="cuda", compute_type="float16")
                 log.info("whisper %s on CUDA", MODEL)
@@ -1400,6 +1420,15 @@ def transcribe_chunk(sess_dir, wav):
              f" lang={info['language']}" if info.get("language") else "")
         return data
     except Exception as e:
+        global _force_cpu
+        if _is_gpu_error(e) and not _force_cpu:
+            # CUDA out of memory / driver error: switch to the CPU and retry this chunk now
+            # (the attempt counter already holds this attempt)
+            slog(sess_dir, logging.WARNING, "%s: GPU error (%s) -> switching Whisper to CPU and retrying",
+                 os.path.basename(wav), str(e)[:120])
+            _force_cpu = True
+            free_model()
+            return transcribe_chunk(sess_dir, wav)
         write_json(epath, {"attempts": attempts + 1, "error": str(e), "at": iso(now()),
                            "trace": traceback.format_exc()[-3000:]})
         slog(sess_dir, logging.ERROR, "%s: transcription failed (attempt %d/%d): %s",
@@ -2226,6 +2255,11 @@ def finalize_session(sess_dir, force=False):
         notify(status, html_path, when)
     if AUDIO_KEEP_DAYS == 0:
         delete_audio(sess_dir, transcribed_only=True)
+    if recap is not None and not force:
+        try:
+            requeue_failed_recaps("Claude works again")
+        except Exception:
+            log.exception("could not re-queue failed recaps")
     return html_path
 
 
@@ -2245,7 +2279,15 @@ def _recap_retry_allowed(sess_dir, m):
         age = now() - _last_activity(sess_dir)
     except (OSError, ValueError):
         return False
-    return m.get("status") == "recap_failed" and age < datetime.timedelta(days=RECAP_RETRY_DAYS)
+    if m.get("status") != "recap_failed" or age >= datetime.timedelta(days=RECAP_RETRY_DAYS):
+        return False
+    if age >= datetime.timedelta(days=RECAP_HOURLY_DAYS):  # after 3 days: once a day
+        try:
+            last = datetime.datetime.fromisoformat(m.get("finalized") or "")
+            return now() - last >= datetime.timedelta(hours=23)
+        except ValueError:
+            return True
+    return True
 
 
 def pending_sessions():
@@ -2259,6 +2301,36 @@ def pending_sessions():
     return out
 
 
+def requeue_failed_recaps(reason):
+    """Claude works again (a recap just succeeded, or the token was renewed): re-run every
+    recap_failed meeting of the last RECAP_RETRY_DAYS days now, even ones given up on."""
+    n = 0
+    for d in all_sessions():
+        m = read_json(manifest_path(d), {})
+        if m.get("status") != "recap_failed" or d in _queued_finalize:
+            continue
+        try:
+            if now() - _last_activity(d) >= datetime.timedelta(days=RECAP_RETRY_DAYS):
+                continue
+        except (OSError, ValueError):
+            continue
+        if m.pop("gave_up", None):
+            write_json(manifest_path(d), m)
+        slog(d, logging.INFO, "re-queued: %s", reason)
+        queue_finalize(d)
+        n += 1
+    if n:
+        log.info("%d failed recap(s) re-queued (%s)", n, reason)
+
+
+_queued_finalize = set()
+
+
+def queue_finalize(d):
+    _queued_finalize.add(d)
+    _jobs.put(("finalize", d, None))
+
+
 def retry_failed_recaps():
     """Hourly while idle: laptops are usually closed/opened, not rebooted, so retrying only at
     watcher start could leave a recap missing for days. Gives up (one popup) after
@@ -2267,9 +2339,11 @@ def retry_failed_recaps():
         m = read_json(manifest_path(d), {})
         if m.get("status") not in ("recap_failed", "processing") or m.get("gave_up"):
             continue
+        if d in _queued_finalize:
+            continue
         if _recap_retry_allowed(d, m):
             slog(d, logging.INFO, "retrying the recap (attempt %d)", m.get("finalize_attempts", 0) + 1)
-            _jobs.put(("finalize", d, None))
+            queue_finalize(d)
         elif m.get("status") == "recap_failed":
             m["gave_up"] = iso(now())
             write_json(manifest_path(d), m)
@@ -2411,6 +2485,7 @@ def worker_loop():
             if kind == "chunk":
                 transcribe_chunk(sess_dir, arg)
             elif kind == "finalize":
+                _queued_finalize.discard(sess_dir)
                 finalize_session(sess_dir)
         except Exception:
             log.exception("worker job %s failed for %s", kind, sess_dir)
