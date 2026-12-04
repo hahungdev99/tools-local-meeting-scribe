@@ -93,6 +93,7 @@ MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
 STOP_AFTER_POLLS = 10      # ~30s without Teams audio before recording pauses
+MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
 
@@ -1527,7 +1528,7 @@ def watch():
         log.info("finish unfinished session %s", d)
         _jobs.put(("finalize", d, None))
     on_cnt = off_cnt = 0
-    last_beat = last_clean = 0
+    last_beat = last_clean = loop_errors = 0
     last_token_check = None
     while not _shutdown.is_set():
         t = time.time()
@@ -1551,7 +1552,10 @@ def watch():
         try:
             active = in_teams_call()
             if sess is not None:
-                track_teams_windows(sess)
+                try:
+                    track_teams_windows(sess)  # diagnostics only: must never end a meeting
+                except Exception as e:
+                    log.warning("Teams window tracking failed: %s", e)
             if sess is None:                                   # idle
                 on_cnt = on_cnt + 1 if active else 0
                 if on_cnt >= START_AFTER_POLLS:
@@ -1585,15 +1589,20 @@ def watch():
                     end_session(sess)
                     sess, on_cnt = None, 0
                     last_clean = 0  # check the audio size cap right after each meeting
+            loop_errors = 0
         except Exception:
-            log.exception("watch loop error")
-            if sess is not None:  # keep what was recorded and process it
+            loop_errors += 1
+            log.exception("watch loop error (%d in a row)", loop_errors)
+            # A transient error (file locked by antivirus, COM hiccup) must not cut the meeting in
+            # two: keep the session and try again next poll. Only a persistent error ends it.
+            if sess is not None and loop_errors >= MAX_LOOP_ERRORS:
+                slog(sess.dir, logging.ERROR, "%d errors in a row -> ending the meeting", loop_errors)
                 try:
                     end_session(sess)
                 except Exception:
                     log.exception("could not end session cleanly")
-            _recording.clear()
-            sess, on_cnt, off_cnt = None, 0, 0
+                _recording.clear()
+                sess, on_cnt, off_cnt, loop_errors = None, 0, 0, 0
         _shutdown.wait(POLL_SEC)
 
 
