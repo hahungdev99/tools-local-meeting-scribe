@@ -20,7 +20,8 @@ Cài đặt và vận hành **chỉ bằng Command Prompt (cmd)**: không cần 
 3. **Xong.** Từ nay cứ họp Teams (app desktop) bình thường:
    - Không cần mở hay bật gì, kể cả sau khi khởi động lại máy.
    - Vài phút sau khi rời họp sẽ hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"**
-   - Trên Desktop có lối tắt **"Biên bản cuộc họp"** (mở thư mục biên bản) và **"Kiểm tra ghi âm cuộc họp"** (khi nghi có lỗi: chụp màn hình cửa sổ này gửi người hỗ trợ).
+   - Trên Desktop có 3 lối tắt: **"Biên bản cuộc họp"** (mở thư mục biên bản), **"Kiểm tra ghi âm cuộc họp"** (khi nghi có lỗi: chụp màn hình cửa sổ này gửi người hỗ trợ) và **"Bỏ qua cuộc họp này (không ghi âm)"** (cuộc họp riêng tư: bấm đúp, phần đã ghi bị xóa, không có biên bản).
+   - Có sự cố (không mở được mic, đổi tai nghe mà không ghi được, ổ đĩa đầy...) sẽ hiện thông báo **ngay trong lúc họp** để bạn sửa kịp.
 
 Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được giữ lại.
 
@@ -36,15 +37,19 @@ Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được gi
 | Ghi âm 2 luồng, cắt theo phút | **Loa** (= "Người khác") và **mic** (= "Tôi") được ghi thành các file WAV dài `chunk_min` phút (mặc định **5 phút**). File được xoay vòng giữa hai lần đọc buffer nên **không mất âm thanh giữa 2 file** |
 | Chép lời song song với ghi âm | Một bên ghi, một bên chép: xong file nào, luồng nền đưa file đó vào `faster-whisper large-v3` (GPU hoặc CPU) trong khi vẫn ghi tiếp |
 | Chịu được rớt mạng | Teams mất âm thanh 30 giây → **tạm dừng ghi** (không ghi mic khi bạn đã rời họp). Vào lại trong **3 phút** → ghi tiếp vào **cùng cuộc họp** |
-| Chịu được cắm/rút tai nghe | Mỗi 3 giây kiểm tra: luồng ghi bị lỗi (thiết bị bị rút) hoặc Windows đổi loa/mic mặc định (cắm tai nghe, Bluetooth) → **tự mở lại thiết bị mới**, ghi tiếp vào cùng cuộc họp, chỉ mất vài giây. Thiết bị chưa sẵn sàng thì tự thử lại mỗi 3 giây |
+| Ghi đúng thiết bị Teams dùng | Ghi loa/mic mà **Teams đang thực sự dùng** (tai nghe Bluetooth, thiết bị chọn riêng trong Teams), không chỉ thiết bị mặc định của Windows. Teams chuyển thiết bị giữa chừng → ghi theo. Tắt mic trong Teams không làm đổi mic đang ghi |
+| Chịu được cắm/rút tai nghe | Mỗi 3 giây kiểm tra: luồng ghi bị lỗi (thiết bị bị rút) hoặc thiết bị cần ghi đổi (cắm tai nghe, Bluetooth) → **tự mở lại thiết bị mới**, ghi tiếp vào cùng cuộc họp, chỉ mất vài giây. Thiết bị chưa sẵn sàng thì tự thử lại mỗi 3 giây |
+| Gập máy (Sleep) | Nhận ra máy vừa ngủ dậy: phần ghi được chốt **đúng lúc gập máy** (giờ kết thúc không bị cộng thời gian ngủ). Ngủ quá 3 phút thì cuộc họp kết thúc ở đó, không gộp với cuộc họp sau |
+| Không ghi mãi | Một cuộc họp tối đa **4 tiếng** (quá thì tách sang cuộc họp mới). Im lặng hoàn toàn **15 phút** (Teams bị treo, quên rời họp) → tự kết thúc |
+| Báo lỗi ngay lúc họp | Thông báo hiện ngay khi: không mở được mic/loa, mất thiết bị quá 1 phút, Teams có tiếng mà trình ghi không thu được gì (sai thiết bị), ổ đĩa sắp đầy / đầy. Cuộc họp dài ≥ 10 phút mà không thu được âm thanh nào → báo lỗi thay vì im lặng bỏ qua |
 | Biên bản minh bạch | HTML ghi rõ **mọi khoảng không ghi âm được** (giờ, độ dài, lý do), "thời lượng họp" và "thời gian có âm thanh", và cảnh báo khi luồng loa hoặc mic im lặng cả cuộc họp |
-| Claude chỉ tóm tắt khi họp **thật sự** xong | Chỉ khi hết 5 phút chờ mà không vào lại, và mọi đoạn đã chép lời xong. Xem [Khi nào Claude được tóm tắt](#khi-nào-claude-được-tóm-tắt) |
+| Claude chỉ tóm tắt khi họp **thật sự** xong | Chỉ khi hết 3 phút chờ mà không vào lại, và mọi đoạn đã chép lời xong. Xem [Khi nào Claude được tóm tắt](#khi-nào-claude-được-tóm-tắt) |
 | Biên bản theo mẫu **Action-Oriented Minutes** | Mẫu biên bản doanh nghiệp phổ biến (Atlassian, Asana): Mục tiêu · Nội dung chính (theo chủ đề) · Quyết định đã chốt · Việc cần làm (bảng: Việc / Người phụ trách / Hạn, mỗi việc đúng 1 người) · Câu hỏi còn mở · Độ tin cậy. Đổi mẫu: sửa `RECAP_PROMPT` trong `meeting_recorder.py` |
-| Chịu lỗi | Một đoạn lỗi Whisper chỉ mất đoạn đó (tự thử lại tối đa 3 lần). Script chết giữa cuộc họp → tự bật lại trong ~10 giây và **nhận lại** cuộc họp đang dở. Tắt máy/khởi động lại → lần chạy sau tự xử lý nốt |
+| Chịu lỗi | Một đoạn lỗi Whisper chỉ mất đoạn đó (tự thử lại tối đa 3 lần, kể cả khi Whisper làm sập chương trình). Script chết giữa cuộc họp → tự bật lại trong ~10 giây và **nhận lại** cuộc họp đang dở. Lỗi tạm thời (file bị khóa...) không cắt đôi cuộc họp. Tắt máy/khởi động lại → lần chạy sau tự xử lý nốt. Claude lỗi (mất mạng, hết lượt) → **tự thử lại mỗi giờ trong 3 ngày**. Claude trả về câu báo lỗi thay vì biên bản → bị loại, coi là lỗi để thử lại. `settings.ini` gõ sai một dòng → dùng giá trị mặc định, ghi cảnh báo vào log |
 | **Một file HTML** cho người đọc | `Documents\MeetingNotes\YYYY\MM\DD\Recap_*.html`: biên bản, transcript gốc (thu gọn), link tới thư mục dữ liệu. Claude lỗi thì HTML vẫn có transcript kèm cảnh báo |
 | Dữ liệu và log để trace | Audio, transcript, log từng cuộc họp ở `data\YYYY\MM\DD\<giờ>\`; log ứng dụng theo ngày ở `logs\YYYY\MM\` |
 | Tự chạy, tự hồi phục | Task Scheduler (khi đăng nhập + kiểm tra mỗi 5 phút) → tiến trình giám sát → tiến trình ghi. Máy chặn Task Scheduler thì tự chuyển sang khóa registry `Run` |
-| Riêng tư | Âm thanh không rời máy, tự xóa định kỳ sau 7 ngày (file chữ được giữ). Chỉ phần chữ của transcript được gửi lên Anthropic qua Claude Code |
+| Riêng tư | Âm thanh không rời máy, lưu 16 kHz mono (~0,25 GB/giờ họp), tự xóa định kỳ sau 7 ngày (file chữ được giữ). Chỉ phần chữ của transcript được gửi lên Anthropic qua Claude Code. Lời nói **sau lúc rời Teams** (30 giây chờ xác nhận) bị bỏ khỏi transcript. Thông báo "biên bản đã sẵn sàng" chỉ hiện **khi không còn họp** (không lộ lên màn hình đang chia sẻ), không chiếm bàn phím, nút mặc định là "No" |
 
 ## Cách hoạt động
 
@@ -117,7 +122,7 @@ Cuối mỗi file HTML có link **"Dữ liệu gốc"** mở thẳng thư mục 
 | Python | 3.10+ (khuyên dùng 3.12, 64-bit) |
 | Claude | Tài khoản Claude có quyền dùng **Claude Code** (Pro/Team...) |
 | GPU (khuyên dùng) | NVIDIA, VRAM ≥ 6 GB. Không có vẫn chạy bằng CPU (installer tự chọn model `large-v3-turbo`) |
-| Ổ đĩa | ~5 GB cài đặt (CUDA ~2 GB, model ~3 GB) + audio ~1,2 GB/giờ họp (giữ 7 ngày) |
+| Ổ đĩa | ~5 GB cài đặt (CUDA ~2 GB, model ~3 GB) + audio ~0,25 GB/giờ họp (giữ 7 ngày, tối đa 20 GB) |
 | Quyền | Không cần admin. **Không cần PowerShell** |
 | Mạng | Chỉ lúc cài (pip, tải model) và khi Claude viết biên bản |
 
@@ -216,7 +221,7 @@ Ngoài ra có `scripts\test_record.cmd 300 2`: ghi ngay trong cửa sổ cmd và
 ### 5. Test với cuộc họp thật
 
 1. Trong Teams bấm **Meet now**, **bật mic và nói vài câu thật** trong vài phút (im lặng dễ khiến Whisper "bịa" câu).
-2. Rời cuộc họp. Biên bản xuất hiện sau khoảng **5,5 phút** (30 giây nhận biết + 5 phút chờ) cộng thời gian Claude viết.
+2. Rời cuộc họp. Biên bản xuất hiện sau khoảng **3,5 phút** (30 giây nhận biết + 3 phút chờ) cộng thời gian Claude viết.
 3. Mở `Documents\MeetingNotes\<năm>\<tháng>\<ngày>\`.
 
 Nếu không có file: `scripts\status.cmd` rồi mở `session.log` của cuộc họp đó.
@@ -299,12 +304,14 @@ setup_tool.py register | unregister | start | stop | restart | status | set KEY 
 
 | Status | Ý nghĩa | Tự xử lý |
 |---|---|---|
-| `recording` / `paused` | Đang ghi / đang chờ 5 phút xem có vào lại không | Script bị tắt ở trạng thái này → lần chạy sau nhận lại (nếu chưa quá 5 phút) hoặc chốt luôn |
+| `recording` / `paused` | Đang ghi / đang chờ 3 phút xem có vào lại không | Script bị tắt ở trạng thái này → lần chạy sau nhận lại (nếu chưa quá 3 phút) hoặc chốt luôn |
 | `processing` | Đang chép lời / viết biên bản | Bị gián đoạn → lần chạy sau làm tiếp (tối đa 3 lần) |
 | `done` | Thành công | Audio tự xóa sau `audio_keep_days` ngày (áp dụng cho mọi trạng thái, xem mục Dọn audio) |
 | `partial` | Có biên bản nhưng một số đoạn lỗi chép lời 3 lần (HTML ghi rõ đoạn nào) | Audio của đoạn lỗi được **giữ 30 ngày**; chạy `reprocess.cmd` để thử lại |
-| `recap_failed` | Có transcript nhưng Claude lỗi; HTML chỉ có transcript + cảnh báo | Tự thử lại khi khởi động lại; hoặc `reprocess.cmd` |
+| `recap_failed` | Có transcript nhưng Claude lỗi; HTML chỉ có transcript + cảnh báo | Tự thử lại mỗi giờ trong 3 ngày (chỉ thông báo lần lỗi đầu và khi bỏ cuộc); hoặc `reprocess.cmd` |
 | `no_speech` | Không nhận ra câu nói nào (chuông, âm báo, cuộc gọi trống): **không tạo HTML, không thông báo** | Phần chữ vẫn giữ trong `data\` để tra lại; audio xóa theo lịch |
+| `no_audio` | Cuộc họp ≥ 10 phút mà **không thu được âm thanh nào** (sai thiết bị, mic bị chặn): không tạo HTML nhưng **có thông báo lỗi** | Kiểm tra mic/loa theo hướng dẫn trong thông báo |
+| `discarded` | Cuộc gọi quá ngắn, hoặc bạn bấm **"Bỏ qua cuộc họp này"** | Dữ liệu bị xóa |
 
 ---
 
@@ -359,13 +366,13 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 **Quyền riêng tư và tuân thủ**
 - Đây là **ghi âm cuộc họp**. Hãy **báo cho người tham dự** và tuân thủ quy định của công ty.
 - Script **không hiện diện trong phòng họp**, người khác không biết đang bị ghi.
-- **Tắt mic (mute) trong Teams không làm script ngừng ghi mic**, vì script mở mic trực tiếp từ Windows.
+- **Tắt mic (mute) trong Teams không làm script ngừng ghi mic**, vì script mở mic trực tiếp từ Windows. Cuộc họp/cuộc gọi riêng tư: bấm đúp lối tắt **"Bỏ qua cuộc họp này (không ghi âm)"** trên Desktop (bấm trước khi vào họp cũng được, có hiệu lực 5 phút).
 - Luồng loa ghi **mọi âm thanh phát ra loa** (nhạc, video, âm báo), không riêng Teams.
 - Audio được giữ trên máy 7 ngày (mặc định) trong `data\`. Đặt `audio_keep_days = 0` nếu muốn xóa ngay sau khi xử lý xong.
 
 ### Dọn audio định kỳ
 
-File audio nặng (~0,7 GB mỗi giờ cho mỗi kênh), file chữ rất nhẹ. Script tự dọn **khi khởi động, sau mỗi cuộc họp và mỗi 6 giờ** (lúc không họp):
+File audio nặng hơn nhiều so với file chữ (16 kHz mono: ~0,12 GB mỗi giờ cho mỗi kênh). Script tự dọn **khi khởi động, sau mỗi cuộc họp và mỗi 6 giờ** (lúc không họp):
 
 | Loại file | Giữ bao lâu |
 |---|---|
