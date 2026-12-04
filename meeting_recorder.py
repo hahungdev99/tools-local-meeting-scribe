@@ -86,6 +86,7 @@ AUDIO_KEEP_DAYS = int(_cfg("audio_keep_days", "MR_AUDIO_KEEP_DAYS", "7"))  # -1 
 # Audio of a chunk that could NOT be transcribed is the only copy of that speech, so it is kept
 # longer (for a manual reprocess), but not forever: WAVs are ~0.7 GB per hour per track.
 FAILED_AUDIO_KEEP_DAYS = 30
+AUDIO_MAX_GB = float(_cfg("audio_max_gb", "MR_AUDIO_MAX_GB", "20"))  # total WAV cap, oldest deleted first; 0 = no cap
 STALE_SESSION_DAYS = 2     # a recording/paused/processing session untouched this long is abandoned
 NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() in ("1", "true", "yes")  # popup when a recap is ready
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
@@ -1322,50 +1323,91 @@ def _audio_cleanup_eligible(sess_dir, m):
     return now() - _last_activity(sess_dir) > datetime.timedelta(days=STALE_SESSION_DAYS)
 
 
+def _remove_wavs(paths):
+    freed, removed = 0, 0
+    for w in paths:
+        try:
+            size = os.path.getsize(w)
+            os.remove(w)
+            freed += size; removed += 1
+        except OSError:
+            pass
+    return freed, removed
+
+
 def cleanup_audio():
-    """Periodic audio retention (runs at start and every 6 h while idle). Text (chunk JSON,
-    transcript, html) is always kept; it is enough to rebuild a recap.
-    - transcribed chunk WAV: deleted AUDIO_KEEP_DAYS after the meeting, whatever the status
-      (done, no_speech, recap_failed, partial, abandoned)
-    - WAV whose transcription failed (no chunk JSON): kept FAILED_AUDIO_KEEP_DAYS for a manual
-      reprocess, then deleted too."""
-    if AUDIO_KEEP_DAYS < 0:
-        return
-    keep = datetime.timedelta(days=AUDIO_KEEP_DAYS)
+    """Periodic audio retention (runs at start, after each meeting and every 6 h while idle).
+    Text (chunk JSON, transcript, html) is always kept; it is enough to rebuild a recap.
+    1. Age: transcribed chunk WAVs are deleted AUDIO_KEEP_DAYS after the meeting, whatever the
+       status (done, no_speech, recap_failed, partial, abandoned); a WAV whose transcription
+       failed (no chunk JSON) is kept FAILED_AUDIO_KEEP_DAYS for a manual reprocess.
+    2. Size: if all WAVs together still exceed AUDIO_MAX_GB, the oldest are deleted (failed ones
+       included, age ignored) until the total is under the cap.
+    A session that is still recording / waiting for a rejoin / being processed is never touched."""
+    keep = datetime.timedelta(days=max(AUDIO_KEEP_DAYS, 0))
     keep_failed = datetime.timedelta(days=max(AUDIO_KEEP_DAYS, FAILED_AUDIO_KEEP_DAYS))
-    freed = 0
+    total_freed, total = 0, 0
+    candidates = []  # (last_activity, sess_dir, manifest, wavs) of sessions safe to clean
     for d in all_sessions():
         wavs = chunk_wavs(d)
         if not wavs:
             continue
         try:
+            total += sum(os.path.getsize(w) for w in wavs)
             m = read_json(manifest_path(d), {})
             if not _audio_cleanup_eligible(d, m):
                 continue
-            age = now() - _last_activity(d)
+            last = _last_activity(d)
         except (OSError, ValueError):
             continue  # no/unreadable session.json: leave it alone
-        if age < keep:
-            continue
-        removed = []
-        for w in wavs:
-            done = os.path.exists(w[:-4] + ".json")
-            if done or age >= keep_failed:
-                try:
-                    size = os.path.getsize(w)
-                    os.remove(w)
-                    freed += size; removed.append(w)
-                except OSError:
-                    pass
-        if removed:
-            left = len(wavs) - len(removed)
+        candidates.append((last, d, m, wavs))
+    candidates.sort(key=lambda c: c[0])  # oldest meeting first
+
+    if AUDIO_KEEP_DAYS >= 0:
+        for i, (last, d, m, wavs) in enumerate(candidates):
+            age = now() - last
+            if age < keep:
+                continue
+            old = [w for w in wavs if age >= keep_failed or os.path.exists(w[:-4] + ".json")]
+            if not old:
+                continue
+            freed, n = _remove_wavs(old)
+            total_freed += freed; total -= freed
+            left = chunk_wavs(d)
+            candidates[i] = (last, d, m, left)
             m["audio_deleted"] = iso(now())
             write_json(manifest_path(d), m)
-            slog(d, logging.INFO, "audio deleted: %d file(s), older than %d days%s", len(removed),
-                 AUDIO_KEEP_DAYS, f"; {left} untranscribed file(s) kept until {FAILED_AUDIO_KEEP_DAYS} days"
+            slog(d, logging.INFO, "audio deleted: %d file(s), older than %d days%s", n, AUDIO_KEEP_DAYS,
+                 f"; {len(left)} untranscribed file(s) kept until {FAILED_AUDIO_KEEP_DAYS} days"
                  if left else "")
-    if freed:
-        log.info("audio cleanup freed %.1f GB", freed / 1e9)
+
+    cap = AUDIO_MAX_GB * 1e9
+    if cap > 0 and total > cap:
+        log.warning("audio uses %.1f GB > limit %g GB -> deleting the oldest audio", total / 1e9, AUDIO_MAX_GB)
+        for last, d, m, wavs in candidates:
+            if total <= cap:
+                break
+            batch = []
+            for w in wavs:  # chunk order = oldest first inside the meeting
+                if total <= cap:
+                    break
+                try:
+                    total -= os.path.getsize(w)
+                except OSError:
+                    continue
+                batch.append(w)
+            if not batch:
+                continue
+            freed, n = _remove_wavs(batch)
+            total_freed += freed
+            m["audio_deleted"] = iso(now())
+            write_json(manifest_path(d), m)
+            slog(d, logging.WARNING, "audio deleted: %d file(s) (total audio over the %g GB limit)",
+                 n, AUDIO_MAX_GB)
+        if total > cap:
+            log.warning("audio still %.1f GB: the rest belongs to meetings in progress", total / 1e9)
+    if total_freed:
+        log.info("audio cleanup freed %.1f GB (audio now %.1f GB)", total_freed / 1e9, max(total, 0) / 1e9)
 
 
 # ---------------- background worker ----------------
@@ -1523,6 +1565,7 @@ def watch():
                 elif (now() - sess.paused_at).total_seconds() >= END_GRACE_SEC:
                     end_session(sess)
                     sess, on_cnt = None, 0
+                    last_clean = 0  # check the audio size cap right after each meeting
         except Exception:
             log.exception("watch loop error")
             if sess is not None:  # keep what was recorded and process it

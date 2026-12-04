@@ -319,6 +319,7 @@ Mở `settings.ini` trong thư mục cài bằng Notepad, sửa, rồi chạy `s
 | `model` | `large-v3` | `MR_MODEL` | `large-v3-turbo` cho máy chỉ có CPU |
 | `language` | `auto` | `MR_LANG` | Ngôn ngữ chép lời. `auto` = tự nhận từng đoạn ~30 giây (họp tiếng Việt, tiếng Anh hoặc xen kẽ). Có thể ép cố định `vi`, `en`, `ja`... Biên bản **luôn viết bằng tiếng Việt** (giữ nguyên tên riêng, thuật ngữ tiếng Anh) |
 | `audio_keep_days` | `7` | `MR_AUDIO_KEEP_DAYS` | Giữ audio bao nhiêu ngày sau cuộc họp. `0` = xóa ngay khi xử lý xong, `-1` = giữ mãi. Xem mục Dọn audio |
+| `audio_max_gb` | `20` | `MR_AUDIO_MAX_GB` | Tổng dung lượng audio tối đa; vượt thì xóa file cũ nhất trước. `0` = không giới hạn |
 | `notify` | `1` | `MR_NOTIFY` | Hiện thông báo "Biên bản đã sẵn sàng. Mở ngay?" (hoặc báo lỗi Claude) khi xong một cuộc họp |
 | `out_dir` | `%USERPROFILE%\Documents\MeetingNotes` | `MR_OUT_DIR` | Nơi chứa file HTML |
 | `home` | thư mục cài | `MR_HOME` | Nơi chứa `data\` và `logs\` |
@@ -364,12 +365,13 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 
 ### Dọn audio định kỳ
 
-File audio nặng (~0,7 GB mỗi giờ cho mỗi kênh), file chữ rất nhẹ. Script tự dọn **khi khởi động và mỗi 6 giờ** (lúc không họp):
+File audio nặng (~0,7 GB mỗi giờ cho mỗi kênh), file chữ rất nhẹ. Script tự dọn **khi khởi động, sau mỗi cuộc họp và mỗi 6 giờ** (lúc không họp):
 
 | Loại file | Giữ bao lâu |
 |---|---|
 | Audio đã chép lời xong (mọi trạng thái: `done`, `no_speech`, `recap_failed`, `partial`, phiên bị bỏ dở) | `audio_keep_days` ngày (mặc định 7) |
 | Audio của đoạn chép lời bị lỗi (chưa có bản chữ, là bản duy nhất của lời nói đó) | 30 ngày, để còn chạy `reprocess.cmd` |
+| **Tổng audio vượt `audio_max_gb` (mặc định 20 GB)** | Xóa ngay các file **cũ nhất** (kể cả audio đoạn lỗi, không chờ đủ 7 / 30 ngày) đến khi tổng dưới 20 GB |
 | Bản chữ (`chunk_*.json`, `transcript.md`), biên bản HTML, log | Giữ mãi (vài KB mỗi cuộc họp) |
 
 Không bao giờ xóa audio của cuộc họp đang ghi hoặc đang xử lý. `scripts\status.cmd` hiện dung lượng audio đang chiếm.
