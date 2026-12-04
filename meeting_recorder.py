@@ -342,6 +342,18 @@ def chunk_wavs(sess_dir):
                   if parse_chunk(p)[0] is not None)
 
 
+def chunk_items(sess_dir):
+    """WAV paths (existing or not) of every chunk that has audio OR a transcript JSON.
+    After audio retention deleted the WAVs, a re-run must still use the JSONs instead of
+    producing an empty recap."""
+    names = set(chunk_wavs(sess_dir))
+    for j in glob.glob(os.path.join(sess_dir, "chunk_*_*.json")):
+        w = os.path.splitext(j)[0] + ".wav"
+        if parse_chunk(w)[0] is not None:
+            names.add(w)
+    return sorted(names)
+
+
 class TrackWriter(threading.Thread):
     """Reads one input stream and writes 16-bit WAV chunks of CHUNK_SEC, starting at
     chunk number `start_idx`. Files are rotated between two buffer reads, so no audio
@@ -835,11 +847,14 @@ def transcribe_chunk(sess_dir, wav):
         return None
 
 
-def merge_segments(segs, gap=4.0):
-    """Sort by time and merge consecutive lines of the same speaker (gap < `gap` s)."""
+def merge_segments(segs, gap=4.0, max_sec=60.0, max_chars=700):
+    """Sort by time and merge consecutive lines of the same speaker (gap < `gap` s),
+    but start a new paragraph (with its own timestamp) after ~max_sec / max_chars so
+    the transcript stays readable when one person talks for a long time."""
     merged = []
     for st, en, spk, txt in sorted(segs, key=lambda x: x[0]):
-        if merged and merged[-1][2] == spk and st - merged[-1][1] < gap:
+        if (merged and merged[-1][2] == spk and st - merged[-1][1] < gap
+                and en - merged[-1][0] <= max_sec and len(merged[-1][3]) + len(txt) <= max_chars):
             merged[-1] = (merged[-1][0], en, spk, merged[-1][3] + " " + txt)
         else:
             merged.append((st, en, spk, txt))
@@ -848,21 +863,56 @@ def merge_segments(segs, gap=4.0):
 
 # ---------------- recap (Claude Code) ----------------
 
-RECAP_PROMPT = """Bạn là thư ký cuộc họp. Dưới đây là transcript tự động (Whisper) của một cuộc họp
-tiếng Việt, có thể sai chính tả, tên riêng, thuật ngữ. "Tôi" là người ghi, "Người khác" là
-những người còn lại (không tách được từng người).
+# Chosen recap format (user decision 2026-12-04): "Action-Oriented Minutes", the common
+# business format (Atlassian / Asana): one owner + one due date per action, open questions
+# kept apart from decisions, neutral past-tense summary per topic.
+RECAP_PROMPT = """Bạn là thư ký cuộc họp chuyên nghiệp. Dưới đây là transcript tự động (Whisper) của một
+cuộc họp tiếng Việt trên Microsoft Teams. Transcript có thể sai chính tả, tên riêng, thuật ngữ.
+"Tôi" là người ghi biên bản (mic), "Người khác" là những người còn lại (không tách được từng người).
 
-Viết biên bản bằng tiếng Việt, định dạng Markdown, gồm đúng các mục:
-# Biên bản cuộc họp {when}
-## Tóm tắt (3-5 câu)
-## Các ý chính
+Viết biên bản theo mẫu "Action-Oriented Minutes", bằng tiếng Việt, định dạng Markdown,
+ĐÚNG các mục và đúng thứ tự sau (không thêm, không bớt mục):
+
+# Biên bản họp: <tiêu đề ngắn gọn nêu chủ đề chính của cuộc họp>
+**Thời gian:** {when} · **Hình thức:** Microsoft Teams · **Người ghi:** Tôi (ghi tự động)
+
+## Mục tiêu cuộc họp
+<1-2 câu: cuộc họp nhằm làm gì>
+
+## Nội dung chính
+<danh sách đánh số theo từng chủ đề; mỗi mục: **Tên chủ đề:** 2-3 câu tóm tắt những gì đã trình
+bày/thảo luận, viết ở thì quá khứ, trung lập, không ghi ai nói gì>
+
 ## Quyết định đã chốt
-## Action items (bảng: Việc | Người phụ trách | Hạn) - ghi "chưa rõ" nếu transcript không nói
-## Vấn đề còn mở / cần làm rõ
-## Ghi chú độ tin cậy (chỗ nào transcript mơ hồ, có thể nghe sai, đoạn nào bị thiếu)
+<gạch đầu dòng, mỗi dòng một quyết định đã thực sự được thống nhất; nếu không có thì ghi đúng câu
+"Không có quyết định nào được chốt.">
 
-Quy tắc: chỉ dùng thông tin có trong transcript, không bịa. Mục nào không có thì ghi "Không có".
-Chỉ trả về nội dung biên bản, không giải thích thêm.
+## Việc cần làm
+| Việc | Người phụ trách | Hạn |
+|---|---|---|
+<mỗi việc bắt đầu bằng động từ; ĐÚNG một người/bộ phận phụ trách; hạn ghi rõ nếu có, nếu transcript
+không nói thì ghi "Chưa rõ". Chỉ ghi việc được giao/thống nhất trong cuộc họp; việc bạn suy ra từ
+nội dung (không ai giao) thì thêm "(gợi ý)" ở cuối cột Việc. Nếu không có việc nào: một dòng
+"Không có việc được giao" | – | –>
+
+## Câu hỏi còn mở
+| Câu hỏi | Ai trả lời | Hạn |
+|---|---|---|
+<chỉ những câu hỏi CHƯA được trả lời hoặc cần làm rõ thêm; câu hỏi đã được trả lời trong buổi thì
+không ghi ở đây. Nếu không có: một dòng "Không có câu hỏi còn treo" | – | –>
+
+## Độ tin cậy
+<1-3 gạch đầu dòng: tên riêng / thuật ngữ có thể nghe sai, đoạn bị thiếu (khoảng không ghi âm),
+chỗ mơ hồ. Nếu transcript rõ ràng thì ghi "Transcript rõ ràng, không có điểm cần lưu ý.">
+
+Quy tắc bắt buộc:
+- Chỉ dùng thông tin có trong transcript, tuyệt đối không bịa tên người, số liệu, ngày tháng.
+- Phân biệt rõ: "Nội dung chính" = đã trình bày/thảo luận; "Quyết định" = đã chốt; "Việc cần làm" = ai làm gì.
+- Khoảng cách giữa các mốc thời gian trong transcript chỉ là lúc không ai nói (im lặng, đang thao tác
+  màn hình), KHÔNG phải mất âm thanh. Chỉ ghi "thiếu âm thanh" khi phần đầu transcript có dòng
+  "KHÔNG có ghi âm trong khoảng ..." và ghi đúng các khoảng đó.
+- Viết ngắn gọn, toàn bộ biên bản khoảng 1-2 trang.
+- Chỉ trả về nội dung biên bản (Markdown), không giải thích, không bọc trong ```.
 
 === TRANSCRIPT ===
 """
@@ -1060,7 +1110,8 @@ def finalize_session(sess_dir, force=False):
     segs, failed = [], []
     audio = {"speaker": 0.0, "mic": 0.0}        # seconds of audio per track
     peaks = {"speaker": [], "mic": []}          # loudest sample per chunk (None if unknown)
-    for wav in wavs:
+    items = chunk_items(sess_dir)
+    for wav in items:
         _idx, kind = parse_chunk(wav)
         r = transcribe_chunk(sess_dir, wav)
         if r is None:
@@ -1110,8 +1161,10 @@ def finalize_session(sess_dir, force=False):
         f.write(transcript)
 
     slog(sess_dir, logging.INFO, "all %d chunk files processed (%d failed) -> Claude recap",
-         len(wavs), len(failed))
-    recap = make_recap(transcript, when) if merged else None
+         len(items), len(failed))
+    when_full = (f"{started:%d/%m/%Y}, {started:%H:%M}–{ended:%H:%M} "
+                 f"({max(1, round(m['duration'] / 60))} phút)")
+    recap = make_recap(transcript, when_full) if merged else None
     warnings = []
     if merged and recap is None:
         warnings.append("Chưa tạo được biên bản tự động (Claude lỗi hoặc chưa đăng nhập). "
