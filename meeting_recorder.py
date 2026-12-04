@@ -148,6 +148,9 @@ START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resume
 STOP_AFTER_POLLS = 10      # ~30s without Teams audio before recording pauses
 RECAP_RETRY_SEC = 3600     # retry failed recaps every hour while idle ...
 RECAP_RETRY_DAYS = 3       # ... for this many days after the meeting
+MAX_MEETING_SEC = 4 * 3600  # a meeting is cut (and a new one started) after 4 h
+SILENCE_END_SEC = 15 * 60    # both tracks completely silent this long -> the meeting is ended
+SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
@@ -353,9 +356,9 @@ def _is_teams_proc(pid):
     return False
 
 
-def teams_audio_active():
-    """True if Teams has an ACTIVE audio session on any speaker or mic endpoint.
-    Works even when you join muted (speaker stream is open during a call)."""
+def _teams_sessions(flows=(0, 1)):
+    """Yield (flow, IAudioSessionControl2) of every ACTIVE Teams audio session.
+    flow 0 = render (speaker), 1 = capture (mic)."""
     global _com_ready
     import comtypes
     from pycaw.pycaw import IAudioSessionManager2, IAudioSessionControl2
@@ -366,7 +369,7 @@ def teams_audio_active():
     enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
                                      comtypes.CLSCTX_INPROC_SERVER)
     me = os.getpid()
-    for flow in (0, 1):  # 0 = render (speaker), 1 = capture (mic)
+    for flow in flows:
         coll = enum.EnumAudioEndpoints(flow, 1)  # DEVICE_STATE_ACTIVE
         for i in range(coll.GetCount()):
             unk = coll.Item(i).Activate(IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None)
@@ -378,8 +381,27 @@ def teams_audio_active():
                     continue
                 pid = ctl.GetProcessId()
                 if pid and pid != me and _is_teams_proc(pid):
-                    return True
+                    yield flow, ctl
+
+
+def teams_audio_active():
+    """True if Teams has an ACTIVE audio session on any speaker or mic endpoint.
+    Works even when you join muted (speaker stream is open during a call)."""
+    for _ in _teams_sessions():
+        return True
     return False
+
+
+def teams_output_peak():
+    """Loudest current output level (0..1) of Teams' speaker sessions: > 0 while someone talks."""
+    from pycaw.pycaw import IAudioMeterInformation
+    peak = 0.0
+    for _flow, ctl in _teams_sessions(flows=(0,)):
+        try:
+            peak = max(peak, ctl.QueryInterface(IAudioMeterInformation).GetPeakValue())
+        except Exception:
+            pass
+    return peak
 
 
 def teams_window_titles():
@@ -481,6 +503,7 @@ class TrackWriter(threading.Thread):
         self.frames = 1024
         self.chunk_frames = CHUNK_SEC * self.rate
         self.stop_evt = threading.Event()
+        self.last_sound = time.time()
         self.stream = pa.open(format=pyaudio.paInt16, channels=self.ch,
                               rate=self.rate, input=True, frames_per_buffer=self.frames,
                               input_device_index=device["index"])
@@ -493,6 +516,7 @@ class TrackWriter(threading.Thread):
         return wf
 
     def run(self):
+        import numpy as np
         idx, written = self.start_idx, 0
         wf = self._open(idx)
         try:
@@ -502,6 +526,8 @@ class TrackWriter(threading.Thread):
                 except Exception as e:  # device unplugged etc.
                     slog(self.sess_dir, logging.WARNING, "track %s read error: %s", self.name_, e)
                     break
+                if data and int(np.abs(np.frombuffer(data, np.int16).astype(np.int32)).max()) >= SOUND_PEAK:
+                    self.last_sound = time.time()
                 wf.writeframes(data)
                 written += self.frames
                 if written >= self.chunk_frames:
@@ -744,6 +770,12 @@ class Session:
             self.recorded = recorded  # the aborted part recorded nothing
             raise
         self._gap_from, self._gap_reason = None, None
+
+    def last_sound(self):
+        """time.time() of the last real sound on any track of the current part (None if no part)."""
+        if self.pa is None or not self.tracks:
+            return None
+        return max(getattr(t, "last_sound", time.time()) for t in self.tracks)
 
     def tracks_dead(self):
         """A track thread ended on its own (device unplugged/removed: read error)."""
@@ -1661,6 +1693,7 @@ def watch():
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
     last_poll = time.time()
+    silence_block = False
     while not _shutdown.is_set():
         t = time.time()
         if t - last_poll > SLEEP_DETECT_SEC and sess is not None and sess.paused_at is None:
@@ -1707,7 +1740,16 @@ def watch():
                     track_teams_windows(sess)  # diagnostics only: must never end a meeting
                 except Exception as e:
                     log.warning("Teams window tracking failed: %s", e)
-            if sess is None:                                   # idle
+            if sess is None and silence_block:                 # ended by silence, Teams still open
+                # Do not start a new meeting from a stuck/forgotten Teams call; only when Teams
+                # releases audio once, or someone is actually heard through Teams again.
+                if not active:
+                    silence_block = False
+                elif teams_output_peak() > 0.02:
+                    silence_block = False
+                    log.info("sound in Teams again after the silence -> watching for a new meeting")
+                on_cnt = 0
+            elif sess is None:                                   # idle
                 on_cnt = on_cnt + 1 if active else 0
                 if on_cnt >= START_AFTER_POLLS:
                     sess = Session(on_chunk=enqueue_chunk)
@@ -1721,6 +1763,18 @@ def watch():
                     slog(sess.dir, logging.INFO,
                          "Teams audio released -> recording paused, meeting kept open %ds for a rejoin",
                          END_GRACE_SEC)
+                elif (now() - sess.started).total_seconds() >= MAX_MEETING_SEC:
+                    slog(sess.dir, logging.WARNING, "meeting reached %d h -> closed here; recording "
+                         "continues as a new meeting", MAX_MEETING_SEC // 3600)
+                    end_session(sess)
+                    sess, on_cnt, off_cnt = None, START_AFTER_POLLS - 1, 0  # next poll starts the follow-up
+                elif sess.last_sound() and time.time() - sess.last_sound() >= SILENCE_END_SEC:
+                    quiet_from = datetime.datetime.fromtimestamp(sess.last_sound())
+                    slog(sess.dir, logging.WARNING, "no sound at all since %s (%d min) -> meeting ended "
+                         "(Teams call stuck or forgotten?)", f"{quiet_from:%H:%M:%S}", SILENCE_END_SEC // 60)
+                    sess.pause(at=quiet_from)
+                    end_session(sess)
+                    sess, on_cnt, off_cnt, silence_block = None, 0, 0, True
                 elif sess.pa is None:                          # devices lost earlier: retry
                     _try_device(sess, sess.retry_open, "audio devices back -> recording continues")
                 elif sess.tracks_dead():
