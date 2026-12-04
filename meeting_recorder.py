@@ -938,6 +938,11 @@ def transcribe_chunk(sess_dir, wav):
         return None
     _idx, kind = parse_chunk(wav)
     t0 = time.time()
+    # Count the attempt BEFORE running Whisper: a native crash (GPU driver reset, ctranslate2
+    # segfault) kills the whole process without reaching `except`; without this the restarted
+    # watcher would retry the same chunk forever and cut the live recording every time.
+    write_json(epath, {"attempts": attempts + 1, "at": iso(now()),
+                       "error": "process died during transcription (native crash?)"})
     try:
         offset, dur = chunk_offset(wav), wav_duration(wav)
         info = {}
