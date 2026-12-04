@@ -11,7 +11,7 @@ even on machines where IT blocks PowerShell.
   python setup_tool.py set KEY VALUE              # edit settings.ini (e.g. set chunk_min 10)
   python setup_tool.py uninstall [--remove-data] [--remove-model]
 """
-import os, sys, glob, json, shutil, datetime, subprocess, tempfile, configparser, winreg
+import os, sys, glob, json, shutil, datetime, subprocess, tempfile, winreg
 from xml.sax.saxutils import escape
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -38,17 +38,44 @@ def ensure_settings():
         print(f"created {SETTINGS}")
 
 
+def _read_text_any(path):
+    """Same tolerant decoding as meeting_recorder.read_text_any (UTF-8 with/without BOM, ANSI)."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "mbcs", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
 def read_settings():
-    cp = configparser.ConfigParser(interpolation=None)  # values may contain %USERPROFILE%
-    cp.read(SETTINGS, encoding="utf-8")
-    return dict(cp["recorder"]) if cp.has_section("recorder") else {}
+    """Lenient reader, same rules as meeting_recorder.parse_settings (never raises)."""
+    out, section = {}, None
+    try:
+        text = _read_text_any(SETTINGS)
+    except OSError:
+        return out
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower(); continue
+        if section not in (None, "recorder"):
+            continue
+        for sep in ("=", ":"):
+            if sep in line:
+                k, v = line.split(sep, 1)
+                out[k.strip().lower()] = v.strip(); break
+    return out
 
 
 def set_setting(key, value):
     """Change one `key = value` line in settings.ini, keeping the comments."""
     ensure_settings()
-    with open(SETTINGS, encoding="utf-8") as f:
-        lines = f.read().splitlines()
+    lines = _read_text_any(SETTINGS).splitlines()
     done = False
     for i, line in enumerate(lines):
         if line.split("=", 1)[0].strip().lower() == key.lower() and not line.lstrip().startswith(";"):
@@ -343,8 +370,8 @@ def status(lines=15):
     print("Health check")
     _ok(os.path.exists(VENV_PY), f"python venv {VENV_PY}", "run scripts\\install.cmd")
     _ok(os.path.exists(SETTINGS), f"settings {SETTINGS}", "run scripts\\install.cmd")
-    print(f"        chunk_min={os.environ.get('MR_CHUNK_MIN') or s.get('chunk_min') or 10}, "
-          f"end_grace_min={s.get('end_grace_min') or 5}, model={model}, language={s.get('language') or 'auto'}, "
+    print(f"        chunk_min={os.environ.get('MR_CHUNK_MIN') or s.get('chunk_min') or 5}, "
+          f"end_grace_min={s.get('end_grace_min') or 3}, model={model}, language={s.get('language') or 'auto'}, "
           f"audio_keep_days={s.get('audio_keep_days') or 7}")
     _ok(_hf_model_cached(model), f"Whisper model {model} downloaded", "run scripts\\install.cmd")
     claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")

@@ -29,7 +29,7 @@ Usage:
 Configuration priority: command line > environment (MR_*) > settings.ini > defaults.
 """
 import os, sys, re, time, glob, json, wave, queue, shutil, logging, threading
-import datetime, traceback, winreg, configparser
+import datetime, traceback, winreg
 
 # ---------------- config ----------------
 HOME = os.path.expanduser("~")
@@ -41,13 +41,49 @@ SCRIPT_PATH = os.path.join(_SCRIPT_DIR, "meeting_recorder.py")
 SETTINGS_FILE = os.path.join(_SCRIPT_DIR, "settings.ini")
 
 
+_CFG_WARNINGS = []  # logged once logging is set up (settings are read before that)
+
+
+def read_text_any(path):
+    """settings.ini edited with Notepad may be UTF-8 (with/without BOM) or the ANSI code page."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    for enc in ("utf-8-sig", "mbcs", "latin-1"):
+        try:
+            return raw.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    return raw.decode("utf-8", "replace")
+
+
+def parse_settings(text):
+    """Lenient `key = value` reader for the [recorder] section (or a file without sections).
+    Never raises: a typo in one line must not stop the recorder (configparser rejects a
+    whole file for a duplicate key, a missing header, a BOM...)."""
+    out, section = {}, None
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith((";", "#")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower(); continue
+        if section not in (None, "recorder"):
+            continue
+        for sep in ("=", ":"):
+            if sep in line:
+                k, v = line.split(sep, 1)
+                out[k.strip().lower()] = v.strip(); break
+    return out
+
+
 def _load_settings():
-    cp = configparser.ConfigParser(interpolation=None)  # values may contain %USERPROFILE%
-    try:
-        cp.read(SETTINGS_FILE, encoding="utf-8")
-    except (configparser.Error, OSError):
+    if not os.path.exists(SETTINGS_FILE):
         return {}
-    return dict(cp["recorder"]) if cp.has_section("recorder") else {}
+    try:
+        return parse_settings(read_text_any(SETTINGS_FILE))
+    except OSError as e:
+        _CFG_WARNINGS.append(f"cannot read {SETTINGS_FILE}: {e}")
+        return {}
 
 
 _SETTINGS = _load_settings()
@@ -70,6 +106,23 @@ def _cfg(key, env, default, cli=None):
     return default
 
 
+def _num(key, env, default, cli=None, lo=None, cast=float):
+    """Numeric setting. Accepts "2,5" and "5 phut"; an unreadable or out-of-range value falls
+    back to the default with a warning instead of crashing the recorder at import."""
+    raw = _cfg(key, env, None, cli=cli)
+    if raw is None:
+        return cast(default)
+    mt = re.search(r"-?\d+(?:[.,]\d+)?", raw)
+    try:
+        v = cast(float(mt.group(0).replace(",", "."))) if mt else None
+    except ValueError:
+        v = None
+    if v is None or (lo is not None and v < lo):
+        _CFG_WARNINGS.append(f"setting {key} = {raw!r} is not valid, using {default}")
+        return cast(default)
+    return v
+
+
 BASE_DIR = _cfg("home", "MR_HOME", _SCRIPT_DIR)
 OUT_DIR = _cfg("out_dir", "MR_OUT_DIR", os.path.join(HOME, "Documents", "MeetingNotes"))  # only .html
 DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session logs
@@ -79,16 +132,16 @@ LANGUAGE = _cfg("language", "MR_LANG", "auto").strip().lower() or "auto"
 # both); the recap itself is always written in Vietnamese.
 AUTO_LANG = LANGUAGE in ("auto", "multi", "multilingual")
 MODEL = _cfg("model", "MR_MODEL", "large-v3")              # "large-v3-turbo" for CPU-only machines
-CHUNK_MIN = float(_cfg("chunk_min", "MR_CHUNK_MIN", "10", cli="--chunk-min"))
+CHUNK_MIN = _num("chunk_min", "MR_CHUNK_MIN", 5, cli="--chunk-min", lo=0.5)
 CHUNK_SEC = max(30, int(CHUNK_MIN * 60))
-END_GRACE_SEC = max(0, int(float(_cfg("end_grace_min", "MR_END_GRACE_MIN", "5")) * 60))
-AUDIO_KEEP_DAYS = int(_cfg("audio_keep_days", "MR_AUDIO_KEEP_DAYS", "7"))  # -1 forever, 0 delete when done
+END_GRACE_SEC = int(_num("end_grace_min", "MR_END_GRACE_MIN", 3, lo=0) * 60)
+AUDIO_KEEP_DAYS = _num("audio_keep_days", "MR_AUDIO_KEEP_DAYS", 7, lo=-1, cast=int)  # -1 forever, 0 delete when done
 # Audio of a chunk that could NOT be transcribed is the only copy of that speech, so it is kept
 # longer (for a manual reprocess), but not forever: WAVs are ~0.7 GB per hour per track.
 FAILED_AUDIO_KEEP_DAYS = 30
-AUDIO_MAX_GB = float(_cfg("audio_max_gb", "MR_AUDIO_MAX_GB", "20"))  # total WAV cap, oldest deleted first; 0 = no cap
+AUDIO_MAX_GB = _num("audio_max_gb", "MR_AUDIO_MAX_GB", 20, lo=0)  # total WAV cap, oldest deleted first; 0 = no cap
 STALE_SESSION_DAYS = 2     # a recording/paused/processing session untouched this long is abandoned
-NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() in ("1", "true", "yes")  # popup when a recap is ready
+NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() not in ("0", "false", "no", "off")  # popup when a recap is ready
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
@@ -149,6 +202,8 @@ def _setup_logging():
 
 _setup_logging()
 log = logging.getLogger("rec")
+for _w in _CFG_WARNINGS:
+    log.warning("settings.ini: %s", _w)
 
 
 def slog(sess_dir, level, msg, *args):
