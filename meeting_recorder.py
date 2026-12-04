@@ -125,6 +125,7 @@ def _num(key, env, default, cli=None, lo=None, cast=float):
 
 BASE_DIR = _cfg("home", "MR_HOME", _SCRIPT_DIR)
 OUT_DIR = _cfg("out_dir", "MR_OUT_DIR", os.path.join(HOME, "Documents", "MeetingNotes"))  # only .html
+SKIP_FLAG = os.path.join(BASE_DIR, "skip_meeting.flag")  # written by the Desktop "skip" shortcut
 DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session logs
 LOG_DIR = os.path.join(BASE_DIR, "logs")    # daily app logs
 LANGUAGE = _cfg("language", "MR_LANG", "auto").strip().lower() or "auto"
@@ -152,6 +153,7 @@ MAX_MEETING_SEC = 4 * 3600  # a meeting is cut (and a new one started) after 4 h
 SILENCE_END_SEC = 15 * 60    # both tracks completely silent this long -> the meeting is ended
 SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
+SKIP_FLAG_MAX_AGE = 300    # a skip request made before a meeting applies to one starting within 5 min
 MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
@@ -1669,6 +1671,19 @@ def _try_device(sess, action, ok_msg):
         return False
 
 
+def skip_session(sess):
+    """User asked not to record this meeting: stop and delete everything recorded so far."""
+    try:
+        sess._close_part()
+    finally:
+        _recording.clear()
+        sess.on_chunk = None
+        sess.discard()
+    log.info("meeting %s skipped by the user: recording stopped and deleted", sess.stamp)
+    popup("Đã BỎ QUA cuộc họp này: phần đã ghi đã bị xóa, không ghi âm tiếp và không tạo biên bản.\n\n"
+          "Cuộc họp sau sẽ được ghi bình thường.", 0x40, defer=False)
+
+
 def end_session(sess):
     """Meeting over for good: finalize (or discard a too-short call)."""
     rec = sess.finish()
@@ -1713,7 +1728,7 @@ def watch():
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
     last_poll = time.time()
-    silence_block = False
+    silence_block = skip_block = False
     last_active = now()
     while not _shutdown.is_set():
         t = time.time()
@@ -1761,7 +1776,22 @@ def watch():
                     track_teams_windows(sess)  # diagnostics only: must never end a meeting
                 except Exception as e:
                     log.warning("Teams window tracking failed: %s", e)
-            if sess is None and silence_block:                 # ended by silence, Teams still open
+            if os.path.exists(SKIP_FLAG):                      # Desktop "skip this meeting" shortcut
+                try:
+                    flag_age = time.time() - os.path.getmtime(SKIP_FLAG)
+                except OSError:
+                    flag_age = 0
+                if sess is not None:
+                    os.remove(SKIP_FLAG)
+                    skip_session(sess)
+                    sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
+                elif flag_age > SKIP_FLAG_MAX_AGE:
+                    os.remove(SKIP_FLAG)                       # stale request, no meeting came
+            if sess is None and skip_block:                    # skipped: wait until Teams hangs up
+                if not active:
+                    skip_block = False
+                on_cnt = 0
+            elif sess is None and silence_block:               # ended by silence, Teams still open
                 # Do not start a new meeting from a stuck/forgotten Teams call; only when Teams
                 # releases audio once, or someone is actually heard through Teams again.
                 if not active:

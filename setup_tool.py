@@ -443,6 +443,7 @@ def status(lines=15):
 
 SHORTCUT_FOLDER = "Bien ban cuoc hop.url"
 SHORTCUT_STATUS = "Kiem tra ghi am cuoc hop.cmd"
+SHORTCUT_SKIP = "Bo qua cuoc hop nay (khong ghi am).cmd"
 
 
 def desktop_dir():
@@ -468,8 +469,9 @@ def shortcuts(create=True):
     import pathlib
     desk = desktop_dir()
     folder_lnk, status_lnk = os.path.join(desk, SHORTCUT_FOLDER), os.path.join(desk, SHORTCUT_STATUS)
+    skip_lnk = os.path.join(desk, SHORTCUT_SKIP)
     if not create:
-        for p in (folder_lnk, status_lnk):
+        for p in (folder_lnk, status_lnk, skip_lnk):
             if os.path.exists(p):
                 os.remove(p); print(f"removed {p}")
         return
@@ -482,7 +484,16 @@ def shortcuts(create=True):
                 f'call "{os.path.join(ROOT, "scripts", "status.cmd")}"\n'
                 "echo.\necho Neu co dong [!!] hay chup man hinh gui nguoi ho tro.\n"
                 f'echo Khoi dong lai trinh ghi am: "{os.path.join(ROOT, "scripts", "restart.cmd")}"\npause\n')
-    print(f"Desktop shortcuts: {folder_lnk}\n                   {status_lnk}")
+    flag = os.path.join(base_dir(), "skip_meeting.flag")
+    with open(skip_lnk, "w", encoding="ascii", errors="replace", newline="\r\n") as f:
+        f.write("@echo off\ntitle Bo qua cuoc hop nay\n"
+                f'echo skip> "{flag}"\n'
+                "echo.\necho Da gui yeu cau BO QUA cuoc hop hien tai:\n"
+                "echo  - phan da ghi se bi XOA, khong ghi tiep, khong tao bien ban\n"
+                "echo  - neu chua vao hop: cuoc hop bat dau trong 5 phut toi se duoc bo qua\n"
+                "echo Trinh ghi am se hien thong bao xac nhan trong vai giay.\n"
+                "echo.\n\"%SystemRoot%\\System32\\timeout.exe\" /t 10\n")
+    print(f"Desktop shortcuts: {folder_lnk}\n                   {status_lnk}\n                   {skip_lnk}")
 
 
 def set_token(token):
