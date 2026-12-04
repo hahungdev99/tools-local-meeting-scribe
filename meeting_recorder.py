@@ -2085,10 +2085,11 @@ def watch():
                         if start_fails >= START_FAIL_POPUP and not start_warned:
                             start_warned = True
                             popup(WARN_TEXT["cannot_start"], 0x30, defer=False)
-                        sess = None  # retried next poll
-                    _recording.set()
-                    sess.start(); on_cnt = off_cnt = 0
-                    slog(sess.dir, logging.INFO, "meeting detected -> recording")
+                        sess = None  # retried next poll; _recording stays clear
+                    else:
+                        _recording.set()
+                        sess.start(); on_cnt = off_cnt = 0
+                        slog(sess.dir, logging.INFO, "meeting detected -> recording")
             elif sess.paused_at is None:                       # recording (or broken)
                 off_cnt = 0 if active else off_cnt + 1
                 if active:
