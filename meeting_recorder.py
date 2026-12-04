@@ -167,6 +167,7 @@ MUTE_POLL_SEC = 0.5        # how often Teams' mic button is read while a meeting
 MUTE_SEARCH_SEC = 10       # how often the button is searched for when not found
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
+BLOCK_MAX_SEC = 4 * 3600   # "don't start a meeting until Teams hangs up" never lasts longer than this
 BROKEN_POPUP_SEC = 60      # devices lost mid-meeting this long -> tell the user
 WRONG_DEVICE_POLLS = 10    # ~30 s of Teams sound while our track hears nothing -> warn
 NO_AUDIO_MIN_SEC = 600     # a meeting this long with no sound at all is a capture problem
@@ -313,11 +314,29 @@ def runpy_code(argv):
 MIC_KEY = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
 
 
-def _in_use(key):
+def _filetime_to_epoch(ft):
+    return ft / 1e7 - 11644473600  # FILETIME (100 ns since 1601) -> Unix seconds
+
+
+def _teams_started_after():
+    """Earliest moment a mic entry may have been written by a RUNNING Teams: the start time of
+    the oldest running Teams process (None if Teams is not running)."""
+    import psutil
+    times = [p.info["create_time"] for p in psutil.process_iter(["name", "create_time"])
+             if (p.info["name"] or "").lower() in TEAMS_EXE and p.info["create_time"]]
+    return min(times) if times else None
+
+
+def _in_use(key, not_before=None):
+    """The entry says "mic in use now" (stop == 0). Windows leaves it like that when the app was
+    killed / the PC lost power during a call, so it only counts if it was written after the
+    running Teams started (not_before) - a stale entry would mean a phantom meeting forever."""
     try:
         stop, _ = winreg.QueryValueEx(key, "LastUsedTimeStop")
         start, _ = winreg.QueryValueEx(key, "LastUsedTimeStart")
-        return stop == 0 and start > 0
+        if not (stop == 0 and start > 0):
+            return False
+        return not_before is None or _filetime_to_epoch(start) >= not_before - 5
     except OSError:
         return False
 
@@ -333,7 +352,15 @@ def _subkeys(key):
 
 
 def teams_mic_in_use():
-    """True if new Teams (packaged) or classic Teams currently holds the mic."""
+    """True if new Teams (packaged) or classic Teams currently holds the mic (fallback when the
+    audio-session check finds nothing). Ignored unless Teams is running and the entry is newer
+    than that Teams process."""
+    try:
+        since = _teams_started_after()
+    except Exception:
+        since = None
+    if since is None:
+        return False  # Teams not running: any "in use" entry is stale
     try:
         root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, MIC_KEY)
     except OSError:
@@ -342,14 +369,14 @@ def teams_mic_in_use():
         for n in list(_subkeys(root)):
             if "teams" in n.lower():
                 with winreg.OpenKey(root, n) as k:
-                    if _in_use(k):
+                    if _in_use(k, since):
                         return True
         try:  # classic Teams = NonPackaged\<path#to#Teams.exe>
             with winreg.OpenKey(root, "NonPackaged") as np_key:
                 for n in list(_subkeys(np_key)):
                     if "teams" in n.lower():
                         with winreg.OpenKey(np_key, n) as k:
-                            if _in_use(k):
+                            if _in_use(k, since):
                                 return True
         except OSError:
             pass
@@ -2305,6 +2332,8 @@ def watch():
     last_token_check = None
     last_poll = time.time()
     silence_block = skip_block = start_warned = disk_warned = continuing = False
+    block_since = continuing_since = 0.0
+    was_blocked = False
     last_disk = 0
     start_fails = 0
     last_active = now()
@@ -2387,6 +2416,16 @@ def watch():
                 log.info("meeting skipped before recording (skip requested %.0fs earlier)", flag_age)
                 popup(SKIPPED_TEXT, 0x40, defer=False)
                 on_cnt, skip_block = 0, True
+            blocked = skip_block or silence_block
+            if blocked and not was_blocked:
+                block_since = t
+            was_blocked = blocked
+            if blocked and t - block_since > BLOCK_MAX_SEC:
+                log.info("no new meeting allowed for %d h (Teams never released audio) -> watching again",
+                         BLOCK_MAX_SEC // 3600)
+                skip_block = silence_block = False
+            if continuing and t - continuing_since > 30:
+                continuing = False  # the 4-h follow-up did not start right away: next one is new
             if sess is None and skip_block:                    # skipped: wait until Teams hangs up
                 if not active:
                     skip_block = False
@@ -2404,6 +2443,7 @@ def watch():
                 on_cnt = on_cnt + 1 if active else 0
                 if not active:
                     start_fails, start_warned, disk_warned = 0, False, False
+                    continuing = False  # Teams released audio: whatever comes next is a new meeting
                 if on_cnt >= START_AFTER_POLLS and disk_free_gb() < DISK_STOP_GB:
                     cleanup_audio()
                     if disk_free_gb() < DISK_STOP_GB:
@@ -2447,7 +2487,7 @@ def watch():
                          "continues as a new meeting", MAX_MEETING_SEC // 3600)
                     end_session(sess)
                     sess, on_cnt, off_cnt = None, START_AFTER_POLLS - 1, 0  # next poll starts the follow-up
-                    continuing = True
+                    continuing, continuing_since = True, time.time()
                 elif sess.last_sound() and time.time() - sess.last_sound() >= SILENCE_END_SEC:
                     quiet_from = datetime.datetime.fromtimestamp(sess.last_sound())
                     slog(sess.dir, logging.WARNING, "no sound at all since %s (%d min) -> meeting ended "
