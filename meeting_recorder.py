@@ -148,6 +148,7 @@ START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resume
 STOP_AFTER_POLLS = 10      # ~30s without Teams audio before recording pauses
 RECAP_RETRY_SEC = 3600     # retry failed recaps every hour while idle ...
 RECAP_RETRY_DAYS = 3       # ... for this many days after the meeting
+SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
@@ -577,7 +578,8 @@ def default_device_ids():
 GAP_REASON = {"device_error": "thiết bị âm thanh bị lỗi hoặc bị rút ra",
               "device_changed": "đổi thiết bị âm thanh (cắm/rút tai nghe, Bluetooth...)",
               "teams_dropped": "Teams mất âm thanh (rớt mạng, rời phòng rồi vào lại)",
-              "restart": "chương trình bị dừng rồi tự chạy lại"}
+              "restart": "chương trình bị dừng rồi tự chạy lại",
+              "sleep": "máy tính ngủ (gập máy / Sleep / Hibernate)"}
 
 
 class Session:
@@ -688,8 +690,9 @@ class Session:
         for t in self.tracks:
             t.start()
 
-    def _close_part(self):
+    def _close_part(self, at=None):
         """Stop the current recording part (if any) and queue its last chunks.
+        at: when the audio really stopped (default now; earlier after a sleep).
         Returns True if a part was open."""
         if self.pa is None:
             return False
@@ -710,7 +713,7 @@ class Session:
         except Exception:
             pass
         self.pa = None
-        self.recorded += (now() - self.part_started).total_seconds()
+        self.recorded += max(0.0, ((at or now()) - self.part_started).total_seconds())
         # transcribe the last (partial) chunks right away (grace period / new part)
         if self.on_chunk and self.recorded >= MIN_MEETING_SEC:
             for t in self.tracks:
@@ -765,12 +768,14 @@ class Session:
     def retry_open(self):
         self._reopen()
 
-    def pause(self):
-        """Teams released audio: stop recording, keep the meeting open for a rejoin."""
-        self._close_part()
+    def pause(self, at=None, reason="teams_dropped"):
+        """Teams released audio (or the computer slept): stop recording, keep the meeting
+        open for a rejoin. at = when the audio stopped (default now)."""
+        at = at or now()
+        self._close_part(at)
         if self._gap_from is None:  # a gap that started earlier (device lost) keeps its start/reason
-            self._gap_from, self._gap_reason = now(), "teams_dropped"
-        self.paused_at = now()
+            self._gap_from, self._gap_reason = at, reason
+        self.paused_at = at
         m = read_json(manifest_path(self.dir), {})
         m.update(status="paused", ended=iso(self._gap_from), recorded_sec=round(self.recorded))
         write_json(manifest_path(self.dir), m)
@@ -1655,8 +1660,23 @@ def watch():
     last_beat = last_clean = loop_errors = 0
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
+    last_poll = time.time()
     while not _shutdown.is_set():
         t = time.time()
+        if t - last_poll > SLEEP_DETECT_SEC and sess is not None and sess.paused_at is None:
+            # Woke up from sleep/hibernate (lid closed). Nothing was recorded meanwhile: close
+            # the part AT the moment the computer slept, so the duration is not inflated by the
+            # sleep and the grace period counts from then (a long sleep ends the meeting there
+            # instead of merging it with the next one).
+            slept = datetime.datetime.fromtimestamp(last_poll)
+            try:
+                sess.pause(at=slept, reason="sleep")
+                slog(sess.dir, logging.WARNING, "computer was asleep %s -> %s: recording paused at %s",
+                     f"{slept:%H:%M:%S}", f"{now():%H:%M:%S}", f"{slept:%H:%M:%S}")
+            except Exception:
+                log.exception("pause after sleep failed")
+            on_cnt = off_cnt = 0
+        last_poll = t
         if t - last_beat > 1800:  # heartbeat every 30 min
             state = ("idle" if sess is None else "paused" if sess.paused_at
                      else "broken (retrying devices)" if sess.pa is None else "recording")
