@@ -142,7 +142,10 @@ AUDIO_KEEP_DAYS = _num("audio_keep_days", "MR_AUDIO_KEEP_DAYS", 7, lo=-1, cast=i
 FAILED_AUDIO_KEEP_DAYS = 30
 AUDIO_MAX_GB = _num("audio_max_gb", "MR_AUDIO_MAX_GB", 20, lo=0)  # total WAV cap, oldest deleted first; 0 = no cap
 STALE_SESSION_DAYS = 2     # a recording/paused/processing session untouched this long is abandoned
-NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() not in ("0", "false", "no", "off")  # popup when a recap is ready
+NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() not in ("0", "false", "no", "off")
+# ask "record and summarize this meeting?" when a meeting starts (no answer = record)
+ASK_CONSENT = _cfg("ask_consent", "MR_ASK_CONSENT", "1").lower() not in ("0", "false", "no", "off")
+CONSENT_TIMEOUT_SEC = int(_num("consent_timeout_sec", "MR_CONSENT_TIMEOUT_SEC", 60, lo=5))  # popup when a recap is ready
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
@@ -1474,12 +1477,16 @@ def notify(status, html_path, when):
 MB_TOPMOST, MB_DEFBUTTON2 = 0x40000, 0x100
 
 
-def _message_box(text, flags):
+def _message_box(text, flags, timeout_ms=None):
+    """MessageBox; with timeout_ms it closes itself (MessageBoxTimeoutW, returns 32000)."""
     import ctypes
-    return ctypes.windll.user32.MessageBoxW(None, text, "Teams Meeting Recorder", flags)
+    u32 = ctypes.windll.user32
+    if timeout_ms:
+        return u32.MessageBoxTimeoutW(None, text, "Teams Meeting Recorder", flags, 0, int(timeout_ms))
+    return u32.MessageBoxW(None, text, "Teams Meeting Recorder", flags)
 
 
-def popup(text, flags, on_yes=None, defer=True):
+def popup(text, flags, on_yes=None, defer=True, on_no=None, default_yes=False, timeout_ms=None):
     """Non-blocking popup (own thread; the caller never waits for a click).
     defer=True: held back while a meeting is open (recording or grace period), so a recap of
     the previous meeting never pops up on a screen being shared in the next one.
@@ -1491,11 +1498,14 @@ def popup(text, flags, on_yes=None, defer=True):
         if _shutdown.is_set():
             return
         f = flags | MB_TOPMOST
-        if flags & 0x0F == 0x04:  # MB_YESNO
+        if flags & 0x0F == 0x04 and not default_yes:  # MB_YESNO
             f |= MB_DEFBUTTON2
         try:
-            if _message_box(text, f) == 6 and on_yes:  # IDYES
+            r = _message_box(text, f, timeout_ms) if timeout_ms else _message_box(text, f)
+            if r == 6 and on_yes:  # IDYES
                 on_yes()
+            elif r == 7 and on_no:  # IDNO (a timeout, 32000, is neither)
+                on_no()
         except Exception:
             log.exception("popup failed")
     threading.Thread(target=_run, daemon=True, name="popup").start()
@@ -1923,6 +1933,31 @@ SKIPPED_TEXT = ("Đã BỎ QUA cuộc họp này: không ghi âm, không tạo b
                 "xóa).\n\nCuộc họp sau sẽ được ghi bình thường.")
 
 
+CONSENT_TEXT = ("Teams vừa vào cuộc họp / cuộc gọi.\n\n"
+                "Bạn có muốn GHI ÂM và TÓM TẮT cuộc họp này không?\n\n"
+                "   Yes (Có): ghi âm và tạo biên bản như bình thường\n"
+                "   No (Không): không ghi, xóa phần vừa ghi\n\n"
+                "Không trả lời thì sau {sec} giây sẽ tự động GHI ÂM.")
+
+
+def ask_consent(sess):
+    """Ask at the start of a meeting (non-blocking). Recording already runs; "No" writes a skip
+    flag bound to THIS meeting, handled by the watch loop. No answer = keep recording."""
+    if not ASK_CONSENT:
+        return
+    stamp = sess.stamp
+
+    def _no():
+        try:
+            with open(SKIP_FLAG, "w", encoding="utf-8") as f:
+                f.write("stamp:" + stamp)
+        except OSError:
+            log.exception("could not write skip flag")
+    slog(sess.dir, logging.INFO, "asking the user whether to record this meeting (%ds)", CONSENT_TIMEOUT_SEC)
+    popup(CONSENT_TEXT.format(sec=CONSENT_TIMEOUT_SEC), 0x04 | 0x20, on_no=_no, defer=False,
+          default_yes=True, timeout_ms=CONSENT_TIMEOUT_SEC * 1000)
+
+
 def skip_session(sess, quiet=False):
     """User asked not to record this meeting: stop and delete everything recorded so far."""
     sess.on_chunk = None  # the last chunks must not be queued for transcription
@@ -2027,7 +2062,7 @@ def watch():
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
     last_poll = time.time()
-    silence_block = skip_block = start_warned = disk_warned = False
+    silence_block = skip_block = start_warned = disk_warned = continuing = False
     last_disk = 0
     start_fails = 0
     last_active = now()
@@ -2085,7 +2120,8 @@ def watch():
             elif target != "next":                             # "No" answered for one meeting
                 remove_skip_flag()
                 if sess is not None and sess.stamp == target:
-                    skip_session(sess)
+                    slog(sess.dir, logging.INFO, "user answered No -> meeting not recorded")
+                    skip_session(sess, quiet=True)
                     sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
             elif sess is not None and sess.paused_at is None and off_cnt == 0:  # in the call now
                 remove_skip_flag()
@@ -2149,6 +2185,10 @@ def watch():
                         _recording.set()
                         sess.start(); on_cnt = off_cnt = 0
                         slog(sess.dir, logging.INFO, "meeting detected -> recording")
+                        if continuing:
+                            continuing = False  # follow-up of a 4-h meeting: already answered
+                        else:
+                            ask_consent(sess)
             elif sess.paused_at is None:                       # recording (or broken)
                 off_cnt = 0 if active else off_cnt + 1
                 if active:
@@ -2165,6 +2205,7 @@ def watch():
                          "continues as a new meeting", MAX_MEETING_SEC // 3600)
                     end_session(sess)
                     sess, on_cnt, off_cnt = None, START_AFTER_POLLS - 1, 0  # next poll starts the follow-up
+                    continuing = True
                 elif sess.last_sound() and time.time() - sess.last_sound() >= SILENCE_END_SEC:
                     quiet_from = datetime.datetime.fromtimestamp(sess.last_sound())
                     slog(sess.dir, logging.WARNING, "no sound at all since %s (%d min) -> meeting ended "
