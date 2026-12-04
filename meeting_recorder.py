@@ -964,13 +964,7 @@ class Session:
     retried every poll) | paused (paused_at set, grace period) -> finish()."""
 
     def __init__(self, on_chunk=None, existing_dir=None):
-        self.on_chunk = on_chunk
-        self.pa, self.tracks, self.keeper, self.part_started = None, [], None, None
-        self.device_ids = None
-        self.endpoints, self._pending_change = {}, None
-        self._gap_from, self._gap_reason = None, None
-        self._warned, self.broken_since = set(), None
-        self.wrong_device = {"speaker": 0, "mic": 0}
+        self._init_state(on_chunk)
         if existing_dir:
             self._adopt(existing_dir)
             return
@@ -989,6 +983,15 @@ class Session:
         except Exception:
             shutil.rmtree(self.dir, ignore_errors=True)
             raise
+
+    def _init_state(self, on_chunk):
+        self.on_chunk = on_chunk
+        self.pa, self.tracks, self.keeper, self.part_started = None, [], None, None
+        self.device_ids = None
+        self.endpoints, self._pending_change = {}, None
+        self._gap_from, self._gap_reason = None, None
+        self._warned, self.broken_since = set(), None
+        self.wrong_device = {"speaker": 0, "mic": 0}
 
     def _adopt(self, sess_dir):
         """Take over a meeting left paused/recording by a previous process (crash,
@@ -2417,6 +2420,83 @@ def skip_current_part(sess):
           "Cuộc họp trước đó vẫn được giữ và sẽ có biên bản như bình thường.", 0x40, defer=False)
 
 
+REJOIN_TEXT = ("Bạn vừa quay lại Teams sau {sec} giây.\n"
+               "Đây là CÙNG cuộc họp lúc nãy (rớt mạng, vào lại) hay một cuộc họp KHÁC?\n\n"
+               "Không trả lời = cùng cuộc họp (ghi tiếp vào cùng biên bản).")
+_user_actions = queue.Queue()   # answers from notification cards, handled by the watch loop
+
+
+def ask_rejoin(sess, away_sec):
+    """Teams came back during the grace period: by default the SAME meeting continues (network
+    drop). Ask, because it may be a different call (back-to-back, a 1:1 right after)."""
+    stamp = sess.stamp
+    slog(sess.dir, logging.INFO, "asking whether this is the same meeting (away %ds)", away_sec)
+    popup(REJOIN_TEXT.format(sec=int(away_sec)), 0x04 | 0x20, defer=False, default_yes=True,
+          on_no=lambda: _user_actions.put(("split", stamp)), timeout_ms=CONSENT_TIMEOUT_SEC * 1000,
+          key="rejoin:" + stamp, labels=("Cùng cuộc họp", "Cuộc họp khác"))
+
+
+def split_off_current_part(old):
+    """The user said the call after the rejoin is a DIFFERENT meeting: move the current part
+    into a new meeting (chunks renumbered from 001, re-transcribed), finalize the old meeting
+    ending where that part began, keep recording into the new one and ask for its consent."""
+    m = read_json(manifest_path(old.dir), {})
+    parts = m.get("parts") or [{"start_idx": 1, "offset": 0}]
+    if len(parts) < 2:
+        return old
+    first_idx, cut = parts[-1]["start_idx"], old.part_started or now()
+    old.on_chunk = None
+    old._close_part()
+    new = Session.__new__(Session)
+    new._init_state(enqueue_chunk)
+    new.started, new.stamp = cut, cut.strftime("%Y-%m-%d_%H%M%S")
+    new.dir = os.path.join(day_dir(DATA_DIR, cut), new.stamp)
+    os.makedirs(new.dir, exist_ok=True)
+    moved, dur = [], 0.0
+    for f in sorted(glob.glob(os.path.join(old.dir, "chunk_*"))):
+        idx, kind = parse_chunk(os.path.splitext(f)[0] + ".wav")
+        if idx is None or idx < first_idx:
+            continue
+        if f.endswith(".wav"):
+            dst = chunk_path(new.dir, idx - first_idx + 1, kind)
+            shutil.move(f, dst)
+            moved.append(dst)
+            if kind == "mic":
+                dur += wav_duration(dst)
+        else:  # transcripts carry the old meeting's timestamps: re-transcribe in the new one
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    new.recorded, new.paused_at = dur, None
+    write_json(manifest_path(new.dir), {
+        "stamp": new.stamp, "started": iso(cut), "status": "recording", "chunk_sec": CHUNK_SEC,
+        "model": MODEL, "language": LANGUAGE, "parts": [{"start_idx": 1, "offset": 0}],
+        "recorded_sec": round(dur), "split_from": old.stamp})
+    m = read_json(manifest_path(old.dir), {})
+    m["parts"] = [p for p in m.get("parts") or [] if p["start_idx"] < first_idx] or parts[:1]
+    end_at = cut
+    gaps = m.get("gaps") or []
+    if gaps and gaps[-1].get("to") == iso(cut):  # the drop before the rejoin = the real end of A
+        end_at = datetime.datetime.fromisoformat(gaps[-1]["from"])
+        m["gaps"] = gaps[:-1]
+    write_json(manifest_path(old.dir), m)
+    old._gap_from, old._gap_reason = end_at, "teams_dropped"
+    slog(old.dir, logging.INFO, "user: the call after the rejoin is another meeting -> split off as %s", new.stamp)
+    end_session(old)
+    _recording.set()
+    try:
+        new._reopen()          # keeps recording (chunk numbers continue after the moved ones)
+    except Exception as e:     # devices busy: 'broken' state, retried every poll by the loop
+        slog(new.dir, logging.WARNING, "could not reopen devices after the split: %s", e)
+    for w in moved:
+        enqueue_chunk(new.dir, w)
+    slog(new.dir, logging.INFO, "meeting split off from %s (started %s) -> recording", old.stamp, f"{cut:%H:%M:%S}")
+    new.consent_asked = False
+    new.consent_due = 0        # ask right away: the user is already looking at the screen
+    return new
+
+
 def read_skip_flag():
     """(target, age_sec) of a pending skip request, or (None, 0). target = "next" for the
     Desktop shortcut, or the stamp of the meeting the user answered "No" for."""
@@ -2494,6 +2574,7 @@ def check_silent_tracks(sess):
 def end_session(sess):
     """Meeting over for good: finalize (or discard a too-short call)."""
     close_popup(consent_key(sess))
+    close_popup("rejoin:" + sess.stamp)
     try:
         record_mute(sess, final=True)
     except Exception:
@@ -2596,6 +2677,11 @@ def watch():
                     track_teams_windows(sess)  # diagnostics only: must never end a meeting
                 except Exception as e:
                     log.warning("Teams window tracking failed: %s", e)
+            while not _user_actions.empty():
+                act, stamp = _user_actions.get_nowait()
+                if act == "split" and sess is not None and sess.stamp == stamp and sess.paused_at is None:
+                    sess = split_off_current_part(sess)
+                    on_cnt = off_cnt = 0
             target, flag_age = read_skip_flag() if os.path.exists(SKIP_FLAG) else (None, 0)
             if target is None:
                 pass
@@ -2729,8 +2815,11 @@ def watch():
             else:                                              # paused (grace period)
                 on_cnt = on_cnt + 1 if active else 0
                 if on_cnt >= START_AFTER_POLLS:
+                    away = (now() - sess.paused_at).total_seconds()
                     if _try_device(sess, sess.resume, "Teams back -> recording resumed in the same meeting"):
                         on_cnt = off_cnt = 0
+                        if ASK_CONSENT:
+                            ask_rejoin(sess, away)
                     else:  # Teams is back but the devices cannot be reopened
                         sess.broken_since = sess.broken_since or time.time()
                         if time.time() - sess.broken_since > BROKEN_POPUP_SEC:
