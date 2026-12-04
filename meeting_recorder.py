@@ -1094,17 +1094,37 @@ def notify(status, html_path, when):
         if status == "partial":
             text = f"Biên bản cuộc họp {when} đã sẵn sàng (một vài đoạn bị lỗi chép lời).\n\nMở ngay?"
         flags = 0x04 | 0x40  # MB_YESNO | MB_ICONINFORMATION
+    popup(text, flags, on_yes=lambda: os.startfile(html_path))
 
-    def _show():
+
+MB_TOPMOST, MB_DEFBUTTON2 = 0x40000, 0x100
+
+
+def _message_box(text, flags):
+    import ctypes
+    return ctypes.windll.user32.MessageBoxW(None, text, "Teams Meeting Recorder", flags)
+
+
+def popup(text, flags, on_yes=None, defer=True):
+    """Non-blocking popup (own thread; the caller never waits for a click).
+    defer=True: held back while a meeting is open (recording or grace period), so a recap of
+    the previous meeting never pops up on a screen being shared in the next one.
+    Never steals the keyboard focus (no MB_SETFOREGROUND) and Yes/No boxes default to No, so
+    a key pressed while typing elsewhere cannot open a recap by accident."""
+    def _run():
+        while defer and _recording.is_set() and not _shutdown.is_set():
+            _shutdown.wait(5)
+        if _shutdown.is_set():
+            return
+        f = flags | MB_TOPMOST
+        if flags & 0x0F == 0x04:  # MB_YESNO
+            f |= MB_DEFBUTTON2
         try:
-            import ctypes
-            r = ctypes.windll.user32.MessageBoxW(None, text, "Teams Meeting Recorder",
-                                                 flags | 0x40000 | 0x10000)  # TOPMOST | SETFOREGROUND
-            if r == 6:  # IDYES
-                os.startfile(html_path)
+            if _message_box(text, f) == 6 and on_yes:  # IDYES
+                on_yes()
         except Exception:
-            log.exception("notify failed")
-    threading.Thread(target=_show, daemon=True, name="notify").start()
+            log.exception("popup failed")
+    threading.Thread(target=_run, daemon=True, name="popup").start()
 
 
 def _user_env(name):
@@ -1133,8 +1153,7 @@ def check_token_expiry():
         text = (f"Token đăng nhập Claude sẽ hết hạn khoảng {expires:%d/%m/%Y} (còn {max(left, 0)} ngày).\n\n"
                 "Sau ngày đó sẽ KHÔNG còn biên bản tự động. Hãy bấm đúp CAI_DAT.cmd trong thư mục cài "
                 "và chọn Y ở câu hỏi token để gia hạn (mất khoảng 1 phút).")
-        threading.Thread(target=lambda: __import__("ctypes").windll.user32.MessageBoxW(
-            None, text, "Teams Meeting Recorder", 0x30 | 0x40000 | 0x10000), daemon=True).start()
+        popup(text, 0x30)
 
 
 def delete_audio(sess_dir, transcribed_only=False):
