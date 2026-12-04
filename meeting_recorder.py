@@ -2190,7 +2190,13 @@ def watch():
                 if on_cnt >= START_AFTER_POLLS:
                     if _try_device(sess, sess.resume, "Teams back -> recording resumed in the same meeting"):
                         on_cnt = off_cnt = 0
-                elif (now() - sess.paused_at).total_seconds() >= END_GRACE_SEC:
+                    else:  # Teams is back but the devices cannot be reopened
+                        sess.broken_since = sess.broken_since or time.time()
+                        if time.time() - sess.broken_since > BROKEN_POPUP_SEC:
+                            sess.warn_user("broken")
+                # evaluated even while Teams is back but resuming keeps failing: never stuck
+                if sess.paused_at is not None and \
+                        (now() - sess.paused_at).total_seconds() >= END_GRACE_SEC:
                     end_session(sess)
                     sess, on_cnt = None, 0
                     last_clean = 0  # check the audio size cap right after each meeting
