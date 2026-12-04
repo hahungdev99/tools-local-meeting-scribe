@@ -1904,17 +1904,40 @@ def _try_device(sess, action, ok_msg):
         return False
 
 
-def skip_session(sess):
+SKIPPED_TEXT = ("Đã BỎ QUA cuộc họp này: không ghi âm, không tạo biên bản (phần đã ghi, nếu có, đã bị "
+                "xóa).\n\nCuộc họp sau sẽ được ghi bình thường.")
+
+
+def skip_session(sess, quiet=False):
     """User asked not to record this meeting: stop and delete everything recorded so far."""
+    sess.on_chunk = None  # the last chunks must not be queued for transcription
     try:
         sess._close_part()
     finally:
         _recording.clear()
-        sess.on_chunk = None
         sess.discard()
     log.info("meeting %s skipped by the user: recording stopped and deleted", sess.stamp)
-    popup("Đã BỎ QUA cuộc họp này: phần đã ghi đã bị xóa, không ghi âm tiếp và không tạo biên bản.\n\n"
-          "Cuộc họp sau sẽ được ghi bình thường.", 0x40, defer=False)
+    if not quiet:
+        popup(SKIPPED_TEXT, 0x40, defer=False)
+
+
+def read_skip_flag():
+    """(target, age_sec) of a pending skip request, or (None, 0). target = "next" for the
+    Desktop shortcut, or the stamp of the meeting the user answered "No" for."""
+    try:
+        with open(SKIP_FLAG, encoding="utf-8", errors="replace") as f:
+            txt = f.read().strip()
+        age = time.time() - os.path.getmtime(SKIP_FLAG)
+    except OSError:
+        return None, 0
+    return (txt[6:].strip() if txt.startswith("stamp:") else "next"), age
+
+
+def remove_skip_flag():
+    try:
+        os.remove(SKIP_FLAG)
+    except OSError:
+        pass
 
 
 def disk_free_gb():
@@ -2039,17 +2062,38 @@ def watch():
                     track_teams_windows(sess)  # diagnostics only: must never end a meeting
                 except Exception as e:
                     log.warning("Teams window tracking failed: %s", e)
-            if os.path.exists(SKIP_FLAG):                      # Desktop "skip this meeting" shortcut
-                try:
-                    flag_age = time.time() - os.path.getmtime(SKIP_FLAG)
-                except OSError:
-                    flag_age = 0
-                if sess is not None:
-                    os.remove(SKIP_FLAG)
+            target, flag_age = read_skip_flag() if os.path.exists(SKIP_FLAG) else (None, 0)
+            if target is None:
+                pass
+            elif skip_block:                                   # double click right after a skip
+                remove_skip_flag()
+            elif target != "next":                             # "No" answered for one meeting
+                remove_skip_flag()
+                if sess is not None and sess.stamp == target:
                     skip_session(sess)
                     sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
-                elif flag_age > SKIP_FLAG_MAX_AGE:
-                    os.remove(SKIP_FLAG)                       # stale request, no meeting came
+            elif sess is not None and sess.paused_at is None and off_cnt == 0:  # in the call now
+                remove_skip_flag()
+                skip_session(sess)
+                sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
+            elif sess is not None:
+                # Already left this meeting (waiting for a rejoin): the user is preparing for the
+                # NEXT one. Keep this meeting (finalized normally), skip the next one.
+                slog(sess.dir, logging.INFO, "skip requested after leaving -> this meeting is kept, "
+                     "the next one will be skipped")
+                end_session(sess)
+                sess, on_cnt, off_cnt = None, 0, 0
+                try:
+                    os.utime(SKIP_FLAG, None)                  # the 5-min window starts now
+                except OSError:
+                    pass
+            elif flag_age > SKIP_FLAG_MAX_AGE:
+                remove_skip_flag()                             # stale request, no meeting came
+            elif active:                                       # next meeting starts: never record it
+                remove_skip_flag()
+                log.info("meeting skipped before recording (skip requested %.0fs earlier)", flag_age)
+                popup(SKIPPED_TEXT, 0x40, defer=False)
+                on_cnt, skip_block = 0, True
             if sess is None and skip_block:                    # skipped: wait until Teams hangs up
                 if not active:
                     skip_block = False
