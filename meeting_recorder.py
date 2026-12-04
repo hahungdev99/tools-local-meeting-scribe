@@ -861,6 +861,36 @@ def notify(status, html_path, when):
     threading.Thread(target=_show, daemon=True, name="notify").start()
 
 
+def _user_env(name):
+    """Fresh value from HKCU\\Environment (setx), falling back to this process."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return os.environ.get(name)
+
+
+def check_token_expiry():
+    """setup-token tokens last one year. Warn (log + popup) when <= 30 days are left."""
+    created = _user_env("CLAUDE_CODE_OAUTH_TOKEN_CREATED")
+    if not created or not _user_env("CLAUDE_CODE_OAUTH_TOKEN"):
+        return
+    try:
+        expires = datetime.date.fromisoformat(created) + datetime.timedelta(days=365)
+    except ValueError:
+        return
+    left = (expires - datetime.date.today()).days
+    if left > 30:
+        return
+    log.warning("Claude token expires about %s (%d days left): run CAI_DAT.cmd, answer Y to the token step", expires, left)
+    if NOTIFY:
+        text = (f"Token đăng nhập Claude sẽ hết hạn khoảng {expires:%d/%m/%Y} (còn {max(left, 0)} ngày).\n\n"
+                "Sau ngày đó sẽ KHÔNG còn biên bản tự động. Hãy bấm đúp CAI_DAT.cmd trong thư mục cài "
+                "và chọn Y ở câu hỏi token để gia hạn (mất khoảng 1 phút).")
+        threading.Thread(target=lambda: __import__("ctypes").windll.user32.MessageBoxW(
+            None, text, "Teams Meeting Recorder", 0x30 | 0x40000 | 0x10000), daemon=True).start()
+
+
 def delete_audio(sess_dir):
     for p in chunk_wavs(sess_dir):
         try:
@@ -1072,7 +1102,7 @@ def watch():
     log.info("watcher started (model=%s, lang=%s, chunk=%ss, end_grace=%ss, out=%s, data=%s)",
              MODEL, LANGUAGE, CHUNK_SEC, END_GRACE_SEC, OUT_DIR, DATA_DIR)
     threading.Thread(target=worker_loop, daemon=True, name="worker").start()
-    if not os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+    if not (os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or _user_env("CLAUDE_CODE_OAUTH_TOKEN")):
         log.warning("CLAUDE_CODE_OAUTH_TOKEN not set: the normal Claude login expires after a few days, "
                     "then recaps fail. Run CAI_DAT.cmd (token step) or: claude setup-token + setx.")
     sess = None
@@ -1094,6 +1124,7 @@ def watch():
         _jobs.put(("finalize", d, None))
     on_cnt = off_cnt = 0
     last_beat = last_clean = 0
+    last_token_check = None
     while not _shutdown.is_set():
         t = time.time()
         if t - last_beat > 1800:  # heartbeat every 30 min
@@ -1106,6 +1137,12 @@ def watch():
             except Exception:
                 log.exception("cleanup failed")
             last_clean = t
+        if datetime.date.today() != last_token_check and sess is None:  # once a day
+            try:
+                check_token_expiry()
+            except Exception:
+                log.exception("token expiry check failed")
+            last_token_check = datetime.date.today()
         try:
             active = in_teams_call()
             if sess is None:                                   # idle

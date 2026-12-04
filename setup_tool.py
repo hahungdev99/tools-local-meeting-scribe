@@ -316,6 +316,16 @@ def stop():
 
 # ---------------- status ----------------
 
+def user_env(name):
+    """Value saved with setx (HKCU\\Environment). A console opened before setx does not
+    see it in os.environ, but background processes started afterwards do."""
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as k:
+            return winreg.QueryValueEx(k, name)[0]
+    except OSError:
+        return None
+
+
 def _hf_model_cached(model):
     hub = os.path.join(os.environ.get("HF_HOME", os.path.join(os.path.expanduser("~"), ".cache", "huggingface")), "hub")
     return any(glob.glob(os.path.join(hub, f"models--*--faster-whisper-{model}", "snapshots", "*", "model.bin")))
@@ -338,9 +348,18 @@ def status(lines=15):
     _ok(_hf_model_cached(model), f"Whisper model {model} downloaded", "run scripts\\install.cmd")
     claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
     _ok(os.path.exists(claude), f"Claude Code CLI ({claude})", "install Claude Code, see README")
-    _ok(bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")),
-        "long-lived Claude token (CLAUDE_CODE_OAUTH_TOKEN) - without it the normal login expires in a few days",
+    has_token = bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or user_env("CLAUDE_CODE_OAUTH_TOKEN"))
+    _ok(has_token, "long-lived Claude token (CLAUDE_CODE_OAUTH_TOKEN) - without it the normal login expires in a few days",
         "run CAI_DAT.cmd again and answer Y to the token question")
+    created = user_env("CLAUDE_CODE_OAUTH_TOKEN_CREATED")
+    if has_token and created:
+        try:
+            expires = datetime.date.fromisoformat(created) + datetime.timedelta(days=365)
+            left = (expires - datetime.date.today()).days
+            _ok(left > 30, f"token created {created}, expires about {expires} ({left} days left)",
+                "run CAI_DAT.cmd again and answer Y to the token question")
+        except ValueError:
+            pass
     has_task, run_val = task_exists(), run_key_value()
     task_lines = []
     if has_task:
@@ -443,6 +462,8 @@ def set_token(token):
     if rc != 0:
         print(f"Khong luu duoc token: {out.strip()}"); return 1
     os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
+    # setup-token tokens are valid for one year (Claude Code docs); remember when it was made
+    _run(["setx", "CLAUDE_CODE_OAUTH_TOKEN_CREATED", datetime.date.today().isoformat()])
     claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
     if os.path.exists(claude):
         r = subprocess.run([claude, "-p", "Reply with the single word OK"] + CLAUDE_FLAGS,

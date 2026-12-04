@@ -157,6 +157,11 @@ setx CLAUDE_CODE_OAUTH_TOKEN "<dán token vào đây>"
 
 Đăng xuất rồi đăng nhập lại Windows để biến có hiệu lực.
 
+**Token có hạn 1 năm** (theo tài liệu Claude Code; không chọn được thời hạn dài hơn, cũng không có lệnh xem ngày hết hạn). Khi tạo token qua `CAI_DAT.cmd`, ngày tạo được lưu vào `CLAUDE_CODE_OAUTH_TOKEN_CREATED`:
+- `status.cmd` hiện ngày hết hạn ước tính.
+- **Còn 30 ngày thì trình ghi hiện thông báo nhắc** (mỗi ngày một lần).
+- Gia hạn: bấm đúp lại `CAI_DAT.cmd`, chọn `Y` ở câu hỏi token.
+
 ### 3. Lấy code và chạy installer
 
 Có git:
