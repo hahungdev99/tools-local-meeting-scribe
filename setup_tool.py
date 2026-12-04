@@ -263,7 +263,7 @@ def selftest(seconds=30, chunk_min=None):
                         m = json.load(f)
                 except (OSError, ValueError):
                     m = {}
-                if m.get("status") in ("done", "partial", "recap_failed"):
+                if m.get("status") in ("done", "partial", "recap_failed", "no_speech", "no_audio", "discarded"):
                     break
             elif time.time() > t_start + 90:  # no session folder: devices could not be opened
                 break
@@ -286,6 +286,22 @@ def selftest(seconds=30, chunk_min=None):
     print(f"Data            : {sess}")
     ok = bool(tracks) and m.get("status") in ("done", "partial", "recap_failed")
     print("SELF-TEST " + ("PASSED" if ok else "FAILED"))
+    print("=" * 70)
+    if ok:
+        print("  GHI THU THANH CONG." + ("" if m.get("status") == "done" else
+              " (Nhung Claude chua tao duoc bien ban: bam dup \"Gia han dang nhap Claude\" tren Desktop.)"))
+        if m.get("html") and os.path.exists(m["html"]):
+            print("  Dang mo bien ban thu...")
+            try:
+                os.startfile(m["html"])
+            except OSError:
+                pass
+    elif m.get("status") in ("no_speech", "no_audio"):
+        print("  GHI THU XONG nhung KHONG nghe thay tieng noi. Hay vua noi (hoac mo mot video co tieng)")
+        print("  trong luc ghi thu, roi chay lai. Neu da noi ma van vay: kiem tra mic/loa trong Windows.")
+    else:
+        print("  GHI THU THAT BAI. Chup man hinh cua so nay gui nguoi ho tro.")
+    print("=" * 70)
     return 0 if ok else 1
 
 
@@ -358,12 +374,69 @@ def _hf_model_cached(model):
     return any(glob.glob(os.path.join(hub, f"models--*--faster-whisper-{model}", "snapshots", "*", "model.bin")))
 
 
+_problems = []   # (english check text, hint) of the failed checks, for the Vietnamese verdict
+
+# Vietnamese (no diacritics: shown in a cmd window) fix for each failed check
+_HINT_VI = {
+    "python venv": "Bam dup CAI_DAT.cmd de cai lai.",
+    "settings": "Bam dup CAI_DAT.cmd de cai lai.",
+    "Whisper model": "Bam dup CAI_DAT.cmd de tai lai model nhan dang giong noi.",
+    "Claude Code CLI": "Bam dup CAI_DAT.cmd de cai Claude Code.",
+    "long-lived Claude token": "Bam dup \"Gia han dang nhap Claude\" tren Desktop.",
+    "token created": "Token sap het han: bam dup \"Gia han dang nhap Claude\" tren Desktop.",
+    "autostart": "Bam dup CAI_DAT.cmd (buoc tu khoi dong).",
+    "recorder process": "Khoi dong lai may, hoac chay scripts\\restart.cmd.",
+}
+
+STATUS_VI_ASCII = {
+    "done": "co bien ban", "partial": "co bien ban (mot vai doan loi)", "recap_failed": "CHUA tao duoc bien ban (se tu thu lai)",
+    "no_speech": "khong co loi noi - khong tao bien ban", "no_audio": "KHONG thu duoc am thanh - kiem tra mic/loa",
+    "processing": "dang tao bien ban", "recording": "dang ghi am", "paused": "dang cho (vua roi Teams)",
+}
+
+
 def _ok(flag, text, hint=""):
     print(f"  [{'OK ' if flag else '!! '}] {text}" + (f"  -> {hint}" if hint and not flag else ""))
+    if not flag:
+        _problems.append(text)
     return flag
 
 
+def _verdict(base):
+    """Plain Vietnamese conclusion printed ABOVE the technical details."""
+    print("=" * 70)
+    if not _problems:
+        print("  KET LUAN: Moi thu binh thuong.")
+    else:
+        print(f"  KET LUAN: CO {len(_problems)} VAN DE CAN SUA:")
+        for text in _problems:
+            hint = next((v for k, v in _HINT_VI.items() if text.startswith(k)), "Chup man hinh gui nguoi ho tro.")
+            print(f"   - {hint}")
+    mans = sorted(glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "session.json")),
+                  key=os.path.getmtime, reverse=True)[:1]
+    for mp in mans:
+        try:
+            with open(mp, encoding="utf-8") as f:
+                m = json.load(f)
+            st = datetime.datetime.fromisoformat(m["started"])
+            print(f"  Cuoc hop gan nhat: {st:%d/%m %H:%M} - {STATUS_VI_ASCII.get(m.get('status'), m.get('status'))}")
+        except (OSError, ValueError, KeyError):
+            pass
+    print("  Danh sach day du: loi tat \"Bien ban cuoc hop\" tren Desktop.")
+    print("=" * 70)
+
+
 def status(lines=15):
+    import contextlib, io
+    _problems.clear()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        _status_details(lines)
+    _verdict(base_dir())
+    print(buf.getvalue(), end="")
+
+
+def _status_details(lines=15):
     s = read_settings()
     model = os.environ.get("MR_MODEL") or s.get("model") or "large-v3"
     base = base_dir()

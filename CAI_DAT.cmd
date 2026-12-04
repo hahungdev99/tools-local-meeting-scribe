@@ -49,8 +49,14 @@ echo ======================================================================
 echo   CAI DAT XONG.
 echo   - Tu nay chi can hop Teams binh thuong. Vai phut sau khi roi cuoc hop
 echo     se co thong bao "Bien ban da san sang".
-echo   - Tren Desktop co 2 loi tat:  "Bien ban cuoc hop"  va
-echo     "Kiem tra ghi am cuoc hop"  (dung khi nghi co loi).
+echo   - Tren Desktop co cac loi tat:
+echo       "Bien ban cuoc hop"          : danh sach cuoc hop + bien ban
+echo       "Kiem tra ghi am cuoc hop"   : khi nghi co loi
+echo       "Bo qua cuoc hop nay"        : cuoc hop rieng tu, khong ghi
+echo       "Gia han dang nhap Claude"   : khi bien ban bao loi dang nhap
+echo       "Tao lai bien ban loi"       : tao lai cac bien ban bi loi
+echo   - Khi vao hop se co thong bao nho o goc man hinh hoi co ghi am khong.
+echo   - Cap nhat ban moi: bam dup  CAP_NHAT.cmd
 echo   - Go cai dat: bam dup  GO_CAI_DAT.cmd
 echo ======================================================================
 pause
