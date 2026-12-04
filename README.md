@@ -19,9 +19,16 @@ Cài đặt và vận hành **chỉ bằng Command Prompt (cmd)**: không cần 
    - Có thể chọn ghi thử 60 giây để kiểm tra.
 3. **Xong.** Từ nay cứ họp Teams (app desktop) bình thường:
    - Không cần mở hay bật gì, kể cả sau khi khởi động lại máy.
-   - Khi vào họp sẽ hiện câu hỏi **"Bạn có muốn GHI ÂM và TÓM TẮT cuộc họp này không?"**: **Yes** = ghi như bình thường, **No** = không ghi (cuộc gọi nhanh, chuyện riêng). Không bấm gì thì sau 60 giây tự động ghi.
+   - Sau khoảng 45 giây trong cuộc họp, một **thông báo nhỏ ở góc dưới bên phải** hỏi **"Có GHI ÂM và TÓM TẮT cuộc họp này không?"**: **Có, ghi âm** = ghi như bình thường, **Không ghi** = xóa phần vừa ghi, không tạo biên bản (cuộc gọi nhanh, chuyện riêng). Không bấm gì, bấm ✕ hoặc cúp máy trước khi trả lời = tự động ghi. Chuông gọi hay cuộc gọi dưới 45 giây sẽ không hỏi.
+   - Rời họp rồi quay lại trong 3 phút: thông báo hỏi **"Cùng cuộc họp"** (ghi tiếp vào cùng biên bản, mặc định) hay **"Cuộc họp khác"** (tách thành biên bản riêng và hỏi có ghi âm không).
    - Vài phút sau khi rời họp sẽ hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"**
-   - Trên Desktop có 3 lối tắt: **"Biên bản cuộc họp"** (mở thư mục biên bản), **"Kiểm tra ghi âm cuộc họp"** (khi nghi có lỗi: chụp màn hình cửa sổ này gửi người hỗ trợ) và **"Bỏ qua cuộc họp này (không ghi âm)"** (cuộc họp riêng tư: bấm đúp, phần đã ghi bị xóa, không có biên bản).
+   - Trên Desktop có 5 lối tắt:
+     - **"Biên bản cuộc họp"**: trang **Danh sách cuộc họp**, ghi trạng thái từng cuộc bằng tiếng Việt (có biên bản / không có lời nói / đã bỏ qua / lỗi, sẽ thử lại lúc mấy giờ) và link mở biên bản. Tên file biên bản có chủ đề cuộc họp.
+     - **"Kiểm tra ghi âm cuộc họp"**: dòng **KẾT LUẬN** ở đầu cho biết mọi thứ bình thường hay cần sửa gì.
+     - **"Bỏ qua cuộc họp này (không ghi âm)"**: cuộc họp riêng tư, phần đã ghi bị xóa.
+     - **"Gia hạn đăng nhập Claude"**: khi biên bản báo lỗi đăng nhập; xong là các biên bản lỗi tự được tạo lại.
+     - **"Tạo lại biên bản lỗi"**: tạo lại ngay các biên bản lỗi trong 30 ngày.
+   - **Cập nhật bản mới**: bấm đúp `CAP_NHAT.cmd` trong thư mục cài (giữ nguyên cấu hình và dữ liệu; cài bằng ZIP cũng được).
    - Có sự cố (không mở được mic, đổi tai nghe mà không ghi được, ổ đĩa đầy...) sẽ hiện thông báo **ngay trong lúc họp** để bạn sửa kịp.
 
 Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được giữ lại.
@@ -309,7 +316,7 @@ setup_tool.py register | unregister | start | stop | restart | status | set KEY 
 | `processing` | Đang chép lời / viết biên bản | Bị gián đoạn → lần chạy sau làm tiếp (tối đa 3 lần) |
 | `done` | Thành công | Audio tự xóa sau `audio_keep_days` ngày (áp dụng cho mọi trạng thái, xem mục Dọn audio) |
 | `partial` | Có biên bản nhưng một số đoạn lỗi chép lời 3 lần (HTML ghi rõ đoạn nào) | Audio của đoạn lỗi được **giữ 30 ngày**; chạy `reprocess.cmd` để thử lại |
-| `recap_failed` | Có transcript nhưng Claude lỗi; HTML chỉ có transcript + cảnh báo | Tự thử lại mỗi giờ trong 3 ngày (chỉ thông báo lần lỗi đầu và khi bỏ cuộc); hoặc `reprocess.cmd` |
+| `recap_failed` | Có transcript nhưng Claude lỗi; HTML chỉ có transcript + cảnh báo | Tự thử lại mỗi giờ trong 3 ngày đầu, sau đó mỗi ngày, tới 30 ngày; **tạo lại ngay khi một biên bản khác chạy được** hoặc khi bấm "Gia hạn đăng nhập Claude" / "Tạo lại biên bản lỗi" |
 | `no_speech` | Không nhận ra câu nói nào (chuông, âm báo, cuộc gọi trống): **không tạo HTML, không thông báo** | Phần chữ vẫn giữ trong `data\` để tra lại; audio xóa theo lịch |
 | `no_audio` | Cuộc họp ≥ 10 phút mà **không thu được âm thanh nào** (sai thiết bị, mic bị chặn): không tạo HTML nhưng **có thông báo lỗi** | Kiểm tra mic/loa theo hướng dẫn trong thông báo |
 | `discarded` | Cuộc gọi quá ngắn, hoặc bạn bấm **"Bỏ qua cuộc họp này"** | Dữ liệu bị xóa |
@@ -330,6 +337,7 @@ Mở `settings.ini` trong thư mục cài bằng Notepad, sửa, rồi chạy `s
 | `audio_max_gb` | `20` | `MR_AUDIO_MAX_GB` | Tổng dung lượng audio tối đa; vượt thì xóa file cũ nhất trước. `0` = không giới hạn |
 | `ask_consent` | `1` | `MR_ASK_CONSENT` | Hỏi "có ghi âm và tóm tắt cuộc họp này không?" khi vào họp (Yes/No; không trả lời = ghi). `0` = không hỏi |
 | `consent_timeout_sec` | `60` | `MR_CONSENT_TIMEOUT_SEC` | Sau bao nhiêu giây không trả lời thì câu hỏi tự đóng và ghi âm |
+| `consent_delay_sec` | `45` | `MR_CONSENT_DELAY_SEC` | Hỏi sau bao nhiêu giây trong cuộc gọi (vẫn ghi từ đầu; chuông / cuộc gọi ngắn không bị hỏi) |
 | `drop_muted_speech` | `1` | `MR_DROP_MUTED` | Bỏ lời "Tôi" nói trong lúc đang tắt mic trên Teams (đọc nút mic của Teams) |
 | `notify` | `1` | `MR_NOTIFY` | Hiện thông báo "Biên bản đã sẵn sàng. Mở ngay?" (hoặc báo lỗi Claude) khi xong một cuộc họp |
 | `out_dir` | `%USERPROFILE%\Documents\MeetingNotes` | `MR_OUT_DIR` | Nơi chứa file HTML |
@@ -370,8 +378,8 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 **Quyền riêng tư và tuân thủ**
 - Đây là **ghi âm cuộc họp**. Hãy **báo cho người tham dự** và tuân thủ quy định của công ty.
 - Script **không hiện diện trong phòng họp**, người khác không biết đang bị ghi.
-- **Tắt mic (mute) trong Teams không làm script ngừng ghi mic** (script mở mic trực tiếp từ Windows), nhưng script đọc nút mic của Teams và **bỏ lời "Tôi" nói trong lúc đang tắt mic** khỏi transcript và biên bản (`drop_muted_speech`). Nếu không đọc được nút mic (Teams đổi giao diện), log ghi rõ và lời nói được giữ nguyên. Audio gốc vẫn nằm trên máy tới khi bị xóa theo lịch.
-- **Dùng loa laptop (không tai nghe)**: mic thu lại cả tiếng người khác phát ra loa. Script tự bỏ các câu bên "Tôi" trùng nội dung với câu bên "Người khác" trong khoảng ±3 giây, để việc của người khác không bị giao nhầm cho bạn. Đeo tai nghe vẫn cho kết quả tốt nhất.
+- **Tắt mic (mute) trong Teams không làm script ngừng ghi mic** (script mở mic trực tiếp từ Windows), nhưng script đọc nút mic của Teams và **bỏ lời "Tôi" nói trong lúc đang tắt mic** khỏi transcript và biên bản (`drop_muted_speech`). Phần audio mic trong lúc tắt mic cũng bị **xóa âm (ghi đè im lặng)** trên máy. Nếu không đọc được nút mic (Teams đổi giao diện), log ghi rõ và lời nói được giữ nguyên.
+- **Dùng loa laptop (không tai nghe)**: mic thu lại cả tiếng người khác phát ra loa. Script tự bỏ câu bên "Tôi" khi nó **lặp lại nguyên văn** câu bên "Người khác" cùng lúc (±1 giây, trùng từ 4 chữ liền trở lên), nên câu trả lời thật của bạn không bị bỏ nhầm; để việc của người khác không bị giao nhầm cho bạn. Đeo tai nghe vẫn cho kết quả tốt nhất.
 - Cuộc họp/cuộc gọi riêng tư: bấm đúp lối tắt **"Bỏ qua cuộc họp này (không ghi âm)"** trên Desktop (bấm trước khi vào họp cũng được, có hiệu lực 5 phút).
 - Luồng loa ghi **mọi âm thanh phát ra loa** (nhạc, video, âm báo), không riêng Teams.
 - Audio được giữ trên máy 7 ngày (mặc định) trong `data\`. Đặt `audio_keep_days = 0` nếu muốn xóa ngay sau khi xử lý xong.
