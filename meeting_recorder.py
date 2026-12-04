@@ -744,6 +744,15 @@ GAP_REASON = {"device_error": "thiết bị âm thanh bị lỗi hoặc bị rú
               "sleep": "máy tính ngủ (gập máy / Sleep / Hibernate)"}
 
 
+def _default_dev(pa, wasapi, key):
+    """Windows' default WASAPI device info, or None (index -1 / lookup error = no such device)."""
+    try:
+        idx = int(wasapi.get(key, -1))
+        return pa.get_device_info_by_index(idx) if idx >= 0 else None
+    except Exception:
+        return None
+
+
 def _wasapi_by_name(pa, wasapi, chosen, fallback, output):
     """PyAudio WASAPI device whose name is the chosen endpoint's friendly name (they match:
     both come from the endpoint's PKEY_Device_FriendlyName); fallback = Windows default."""
@@ -843,13 +852,13 @@ class Session:
         tracks, keeper = [], None
         try:
             wasapi = pa.get_host_api_info_by_type(pyaudio.paWASAPI)
-            out_dev = pa.get_device_info_by_index(wasapi["defaultOutputDevice"])
-            in_dev = pa.get_device_info_by_index(wasapi["defaultInputDevice"])
+            # a machine may have no mic (desktop) or no default speaker: record what exists
+            out_dev, in_dev = _default_dev(pa, wasapi, "defaultOutputDevice"), _default_dev(pa, wasapi, "defaultInputDevice")
             chosen = choose_endpoints()
             out_dev, in_dev = _wasapi_by_name(pa, wasapi, chosen.get(0), out_dev, output=True), \
                 _wasapi_by_name(pa, wasapi, chosen.get(1), in_dev, output=False)
             loop_dev = None
-            for d in pa.get_loopback_device_info_generator():
+            for d in (pa.get_loopback_device_info_generator() if out_dev else ()):
                 if out_dev["name"] in d["name"]:
                     loop_dev = d; break
             if loop_dev:
@@ -866,11 +875,15 @@ class Session:
                 except OSError as e:
                     slog(self.dir, logging.WARNING, "silence keeper failed: %s", e)
             else:
-                slog(self.dir, logging.WARNING, "no loopback device found for %s", out_dev["name"])
-            try:
-                tracks.append(TrackWriter(pa, in_dev, "mic", self.dir, self.on_chunk, start_idx))
-            except OSError as e:
-                slog(self.dir, logging.WARNING, "mic open failed: %s", e)
+                slog(self.dir, logging.WARNING, "no loopback device found for %s",
+                     out_dev["name"] if out_dev else "(no speaker device)")
+            if in_dev:
+                try:
+                    tracks.append(TrackWriter(pa, in_dev, "mic", self.dir, self.on_chunk, start_idx))
+                except OSError as e:
+                    slog(self.dir, logging.WARNING, "mic open failed: %s", e)
+            else:
+                slog(self.dir, logging.WARNING, "no microphone device")
             if not tracks:
                 raise RuntimeError("could not open any audio track (speaker loopback or mic)")
         except Exception:
@@ -880,15 +893,17 @@ class Session:
         self.part_started = now()
         kinds = {t.kind for t in tracks}
         if "mic" not in kinds:
-            self.warn_user("no_mic", in_dev["name"])
+            self.warn_user("no_mic", in_dev["name"] if in_dev else "(none)")
         if "speaker" not in kinds:
-            self.warn_user("no_speaker", out_dev["name"])
+            self.warn_user("no_speaker", out_dev["name"] if out_dev else "(none)")
         self.device_ids = default_device_ids()
-        self.endpoints = {f: c for f, c in chosen.items() if c and c[1] in (out_dev["name"], in_dev["name"])}
+        names = {d["name"] for d in (out_dev, in_dev) if d}
+        self.endpoints = {f: c for f, c in chosen.items() if c and c[1] in names}
         self._pending_change = None
         src = {f: (c[2] if c else "default") for f, c in chosen.items()}
         slog(self.dir, logging.INFO, "recording part from chunk %03d: out=%s [%s] | mic=%s [%s] | chunk=%ss",
-             start_idx, out_dev["name"], src.get(0), in_dev["name"], src.get(1), CHUNK_SEC)
+             start_idx, out_dev["name"] if out_dev else "-", src.get(0),
+             in_dev["name"] if in_dev else "-", src.get(1), CHUNK_SEC)
 
     def start(self):
         if self.keeper:
