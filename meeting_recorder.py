@@ -143,6 +143,8 @@ FAILED_AUDIO_KEEP_DAYS = 30
 AUDIO_MAX_GB = _num("audio_max_gb", "MR_AUDIO_MAX_GB", 20, lo=0)  # total WAV cap, oldest deleted first; 0 = no cap
 STALE_SESSION_DAYS = 2     # a recording/paused/processing session untouched this long is abandoned
 NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() not in ("0", "false", "no", "off")
+# drop "Tôi" speech said while muted in Teams (detected from Teams' mic button)
+DROP_MUTED = _cfg("drop_muted_speech", "MR_DROP_MUTED", "1").lower() not in ("0", "false", "no", "off")
 # ask "record and summarize this meeting?" when a meeting starts (no answer = record)
 ASK_CONSENT = _cfg("ask_consent", "MR_ASK_CONSENT", "1").lower() not in ("0", "false", "no", "off")
 CONSENT_TIMEOUT_SEC = int(_num("consent_timeout_sec", "MR_CONSENT_TIMEOUT_SEC", 60, lo=5))  # popup when a recap is ready
@@ -160,6 +162,8 @@ DISK_STOP_GB = 0.5         # below this a meeting is stopped (kept) / not starte
 SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
 ECHO_WINDOW_SEC = 3.0      # mic text repeating speaker text within +-3 s = echo of the speakers
 ECHO_MIN_COVER = 0.6       # share of the mic segment's text found in the speaker text
+MUTE_POLL_SEC = 0.5        # how often Teams' mic button is read while a meeting is open
+MUTE_SEARCH_SEC = 10       # how often the button is searched for when not found
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
 BROKEN_POPUP_SEC = 60      # devices lost mid-meeting this long -> tell the user
@@ -497,6 +501,136 @@ def choose_endpoints(current=None):
         else:
             out[flow] = None
     return out
+
+
+def mute_state_from_name(name):
+    """Teams' mic button is labelled with the ACTION it offers: "Unmute" while muted, "Mute"
+    while the mic is on (English / Vietnamese UI). True = muted, False = mic on, None = not a
+    mic-mute button."""
+    n = (name or "").lower()
+    if any(k in n for k in ("camera", "video", "speaker", "loa", "máy ảnh")):
+        return None
+    if not any(k in n for k in ("mic", "ctrl+shift+m", "micrô")):  # not "Unmute" of a muted chat
+        return None
+    if any(k in n for k in ("unmute", "un-mute", "bật tiếng", "bật mic", "bật micrô", "turn mic on",
+                            "turn on mic")):
+        return True
+    if any(k in n for k in ("mute", "tắt tiếng", "tắt mic", "tắt micrô", "turn mic off", "turn off mic")):
+        return False
+    return None
+
+
+class MuteWatcher(threading.Thread):
+    """Reads Teams' mic button through UI Automation every MUTE_POLL_SEC while a meeting is
+    open, and keeps the intervals during which the user was muted in Teams (the recorder's own
+    mic keeps recording: Teams' mute is app-level). Own thread and own COM apartment; the
+    found button is cached, the tree is searched again only when it disappears.
+    State is None (unknown) when no mic button is visible: then nothing is dropped."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="mute")
+        self.lock = threading.Lock()
+        self.muted_since = None        # datetime while muted
+        self.closed = []               # [(from, to)] finished muted intervals, taken by the loop
+        self.state = None
+        self.label = None              # last button name seen (logged once per meeting)
+        self.candidates = set()        # button names mentioning mute/mic (diagnostics)
+        self._uia = self._el = None
+        self._next_search = 0.0
+
+    def _init_uia(self):
+        import comtypes, comtypes.client
+        try:
+            comtypes.CoInitialize()
+        except OSError:
+            pass
+        comtypes.client.GetModule("UIAutomationCore.dll")
+        from comtypes.gen.UIAutomationClient import CUIAutomation, IUIAutomation
+        self._uia = comtypes.CoCreateInstance(CUIAutomation._reg_clsid_, interface=IUIAutomation,
+                                              clsctx=comtypes.CLSCTX_INPROC_SERVER)
+
+    def _find_button(self):
+        import ctypes, ctypes.wintypes as wt, psutil
+        pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in TEAMS_EXE}
+        hwnds = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+        def cb(h, _l):
+            pid = wt.DWORD()
+            ctypes.windll.user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+            if pid.value in pids and ctypes.windll.user32.IsWindowVisible(h):
+                hwnds.append(h)
+            return True
+        ctypes.windll.user32.EnumWindows(cb, 0)
+        cond = self._uia.CreatePropertyCondition(30003, 50000)  # ControlType = Button
+        found = None
+        for h in hwnds:
+            try:
+                btns = self._uia.ElementFromHandle(h).FindAll(4, cond)  # descendants
+            except Exception:
+                continue
+            for i in range(btns.Length):
+                el = btns.GetElement(i)
+                name = el.CurrentName or ""
+                if any(k in name.lower() for k in ("mute", "mic", "tiếng")):
+                    self.candidates.add(name[:80])   # logged per meeting to learn the labels
+                if found is None and mute_state_from_name(name) is not None:
+                    found = el
+        return found
+
+    def _read(self):
+        if self._el is not None:
+            try:
+                st = mute_state_from_name(self._el.CurrentName)
+                if st is not None:
+                    self.label = self._el.CurrentName
+                    return st
+            except Exception:
+                pass
+            self._el = None
+        if time.time() >= self._next_search:
+            self._next_search = time.time() + MUTE_SEARCH_SEC
+            self._el = self._find_button()
+            if self._el is not None:
+                return self._read()
+        return None
+
+    def _set(self, st):
+        t = now()
+        with self.lock:
+            if st and self.muted_since is None:
+                self.muted_since = t
+            elif not st and self.muted_since is not None:
+                self.closed.append((self.muted_since, t))
+                self.muted_since = None
+            self.state = st
+
+    def take(self):
+        """(closed intervals since last call, currently muted?) for the watch loop."""
+        with self.lock:
+            out, self.closed = self.closed, []
+            return out, self.muted_since
+
+    def run(self):
+        try:
+            self._init_uia()
+        except Exception as e:
+            log.warning("Teams mute detection unavailable: %s", e)
+            return
+        while not _shutdown.is_set():
+            if _recording.is_set():
+                try:
+                    self._set(self._read())
+                except Exception as e:
+                    log.debug("mute read failed: %s", e)
+                    self._set(None)
+            else:
+                self._set(None)
+                self._el = None
+            _shutdown.wait(MUTE_POLL_SEC)
+
+
+_mute_watcher = None
 
 
 def teams_window_titles():
@@ -1277,6 +1411,27 @@ def drop_echo(sess_dir, segs, window=ECHO_WINDOW_SEC):
     return kept
 
 
+def drop_muted(sess_dir, segs, started, muted):
+    """Drop "Tôi" (mic) segments whose middle falls in an interval muted in Teams: private
+    talk while muted must not reach the recap / Claude."""
+    spans = []
+    for iv in muted or []:
+        try:
+            spans.append(((datetime.datetime.fromisoformat(iv["from"]) - started).total_seconds(),
+                          (datetime.datetime.fromisoformat(iv["to"]) - started).total_seconds()))
+        except (KeyError, ValueError):
+            pass
+    if not spans:
+        return segs
+    me = SPEAKER_LABEL["mic"]
+    kept = [sg for sg in segs
+            if sg[2] != me or not any(a <= (sg[0] + sg[1]) / 2 < b for a, b in spans)]
+    if len(kept) != len(segs):
+        slog(sess_dir, logging.INFO, "%d \"Tôi\" segment(s) said while muted in Teams dropped",
+             len(segs) - len(kept))
+    return kept
+
+
 def drop_outside_meeting(sess_dir, segs, started, ended, gaps):
     """Drop speech recorded while Teams was NOT in the call: the ~30 s after leaving (audio
     keeps recording until the absence is confirmed), after the meeting end and inside gaps.
@@ -1637,6 +1792,7 @@ def finalize_session(sess_dir, force=False):
             peaks[kind].append(r.get("peak"))
     segs = drop_outside_meeting(sess_dir, segs, started, ended, m.get("gaps"))
     segs = drop_echo(sess_dir, segs)
+    segs = drop_muted(sess_dir, segs, started, m.get("muted"))
     merged = merge_segments(segs)
     free_model_if_idle()
     # chunks also hold the ~30 s recorded after leaving (dropped above): never report more
@@ -2038,6 +2194,33 @@ def disk_free_gb():
         return 1e9
 
 
+def record_mute(sess, final=False):
+    """Move the MuteWatcher's muted intervals into session.json["muted"] (main thread only).
+    final=True closes an interval still open (meeting over)."""
+    if _mute_watcher is None:
+        return
+    closed, since = _mute_watcher.take()
+    if final and since is not None:
+        closed.append((since, now()))
+    cands = sorted(_mute_watcher.candidates - getattr(sess, "_mute_cands", set()))
+    if cands:
+        sess._mute_cands = getattr(sess, "_mute_cands", set()) | set(cands)
+        slog(sess.dir, logging.INFO, "Teams buttons mentioning mute/mic: %s", " || ".join(cands))
+    label = _mute_watcher.label
+    if label and label != getattr(sess, "_mute_label", None):
+        sess._mute_label = label
+        slog(sess.dir, logging.INFO, "Teams mic button found: %r", label)
+    if since is not None and not getattr(sess, "_mute_open", False):
+        slog(sess.dir, logging.INFO, "Teams mic muted -> \"Tôi\" speech from now on is dropped")
+    elif since is None and getattr(sess, "_mute_open", False):
+        slog(sess.dir, logging.INFO, "Teams mic unmuted")
+    sess._mute_open = since is not None and not final
+    if closed:
+        m = read_json(manifest_path(sess.dir), {})
+        m.setdefault("muted", []).extend({"from": iso(a), "to": iso(b)} for a, b in closed)
+        write_json(manifest_path(sess.dir), m)
+
+
 def check_silent_tracks(sess):
     """Teams' own meters show sound on a flow while our track of that flow has heard nothing
     for WRONG_DEVICE_POLLS polls in a row: we are recording the wrong device -> tell the user
@@ -2061,6 +2244,10 @@ def check_silent_tracks(sess):
 
 def end_session(sess):
     """Meeting over for good: finalize (or discard a too-short call)."""
+    try:
+        record_mute(sess, final=True)
+    except Exception:
+        log.exception("could not save muted intervals")
     rec = sess.finish()
     _recording.clear()
     if rec >= MIN_MEETING_SEC:
@@ -2078,6 +2265,10 @@ def watch():
     log.info("watcher started (model=%s, lang=%s, chunk=%ss, end_grace=%ss, out=%s, data=%s)",
              MODEL, LANGUAGE, CHUNK_SEC, END_GRACE_SEC, OUT_DIR, DATA_DIR)
     threading.Thread(target=worker_loop, daemon=True, name="worker").start()
+    global _mute_watcher
+    if DROP_MUTED and _mute_watcher is None:
+        _mute_watcher = MuteWatcher()
+        _mute_watcher.start()
     if not (os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or _user_env("CLAUDE_CODE_OAUTH_TOKEN")):
         log.warning("CLAUDE_CODE_OAUTH_TOKEN not set: the normal Claude login expires after a few days, "
                     "then recaps fail. Run CAI_DAT.cmd (token step) or: claude setup-token + setx.")
@@ -2282,6 +2473,8 @@ def watch():
                     end_session(sess)
                     sess, on_cnt = None, 0
                     last_clean = 0  # check the audio size cap right after each meeting
+            if sess is not None:
+                record_mute(sess)
             if sess is not None and sess.pa is not None and sess.paused_at is None:
                 check_silent_tracks(sess)
                 if t - last_disk > 60:                         # free space, once a minute
