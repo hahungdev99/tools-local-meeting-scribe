@@ -496,28 +496,46 @@ def shortcuts(create=True):
     print(f"Desktop shortcuts: {folder_lnk}\n                   {status_lnk}\n                   {skip_lnk}")
 
 
+def check_token(token, claude=None):
+    """(ok, message): ask Claude a one-word question with ONLY this token (nothing saved yet)."""
+    claude = claude or shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
+    if not os.path.exists(claude):
+        return False, "khong tim thay Claude Code (claude.exe)"
+    env = dict(os.environ, CLAUDE_CODE_OAUTH_TOKEN=token)
+    try:
+        r = subprocess.run([claude, "-p", "Reply with the single word OK"] + CLAUDE_FLAGS,
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL, env=env,
+                           cwd=tempfile.gettempdir(), creationflags=CREATE_NO_WINDOW)
+    except Exception as e:
+        return False, str(e)
+    if r.returncode == 0 and (r.stdout or "").strip():
+        return True, "OK"
+    return False, ((r.stderr or "") + (r.stdout or "")).strip()[:200] or f"rc={r.returncode}"
+
+
 def set_token(token):
-    """Store CLAUDE_CODE_OAUTH_TOKEN for the user (like setx) and restart the recorder
-    so the background process picks it up."""
-    token = token.strip().strip('"')
+    """Verify the token with Claude FIRST, then store it for the user (setx) and restart the
+    recorder. A truncated / wrapped paste must never replace a working login."""
+    import re
+    token = re.sub(r"\s+", "", token.strip().strip('"'))  # pasted over several lines
     if not token.startswith("sk-ant-"):
-        print("Token khong hop le (phai bat dau bang sk-ant-). Bo qua."); return 1
+        print("Token khong hop le (phai bat dau bang sk-ant-). Khong luu gi ca."); return 1
+    print("Dang kiem tra token voi Claude (toi da 2 phut)...")
+    ok, msg = check_token(token)
+    if not ok:
+        print("Token KHONG dung duoc, KHONG luu (dang nhap hien tai van giu nguyen).")
+        print(f"  Ly do: {msg}")
+        print("  Hay chay lai buoc tao token va copy DAY DU (bat dau bang sk-ant-, mot dong lien).")
+        return 1
     rc, out = _run(["setx", "CLAUDE_CODE_OAUTH_TOKEN", token])
     if rc != 0:
         print(f"Khong luu duoc token: {out.strip()}"); return 1
     os.environ["CLAUDE_CODE_OAUTH_TOKEN"] = token
     # setup-token tokens are valid for one year (Claude Code docs); remember when it was made
     _run(["setx", "CLAUDE_CODE_OAUTH_TOKEN_CREATED", datetime.date.today().isoformat()])
-    claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
-    if os.path.exists(claude):
-        r = subprocess.run([claude, "-p", "Reply with the single word OK"] + CLAUDE_FLAGS,
-                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL,
-                           cwd=tempfile.gettempdir(), creationflags=CREATE_NO_WINDOW)
-        print("Token OK: Claude tra loi duoc." if r.returncode == 0 else
-              f"Canh bao: Claude chua dung duoc token ({(r.stderr or r.stdout).strip()[:200]})")
+    print("Token OK: Claude tra loi duoc. Da luu token dai han (CLAUDE_CODE_OAUTH_TOKEN).")
     if task_exists() or run_key_value():
         stop(); start()
-    print("Da luu token dai han (CLAUDE_CODE_OAUTH_TOKEN).")
     return 0
 
 
