@@ -383,7 +383,7 @@ def status(lines=15):
     wavs = glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "chunk_*.wav"))
     size = sum(os.path.getsize(w) for w in wavs if os.path.exists(w))
     print(f"        audio on disk: {size / 1e9:.1f} GB in {len(wavs)} file(s) "
-          f"(deleted automatically after audio_keep_days)")
+          f"(limit {s.get('audio_max_gb') or 20} GB, oldest deleted first; also deleted after audio_keep_days)")
 
     print(f"\nLatest meetings ({os.path.join(base, 'data')}):")
     mans = sorted(glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "session.json")),
