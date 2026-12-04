@@ -908,7 +908,8 @@ GAP_REASON = {"device_error": "thiết bị âm thanh bị lỗi hoặc bị rú
               "device_changed": "đổi thiết bị âm thanh (cắm/rút tai nghe, Bluetooth...)",
               "teams_dropped": "Teams mất âm thanh (rớt mạng, rời phòng rồi vào lại)",
               "restart": "chương trình bị dừng rồi tự chạy lại",
-              "sleep": "máy tính ngủ (gập máy / Sleep / Hibernate)"}
+              "sleep": "máy tính ngủ (gập máy / Sleep / Hibernate)",
+              "skipped": "bạn đã chọn bỏ qua (không ghi) phần này"}
 
 
 def _default_dev(pa, wasapi, key):
@@ -2205,6 +2206,34 @@ def skip_session(sess, quiet=False):
         popup(SKIPPED_TEXT, 0x40, defer=False)
 
 
+def skip_current_part(sess):
+    """Skip requested while the open meeting has several parts (a call joined within the grace
+    period was merged into it): delete only the CURRENT part and keep / finalize the earlier
+    ones, so a private call never takes the previous meeting down with it."""
+    m = read_json(manifest_path(sess.dir), {})
+    parts = m.get("parts") or [{"start_idx": 1, "offset": 0}]
+    first_idx = parts[-1]["start_idx"]
+    cut = sess.part_started or now()
+    sess.on_chunk = None
+    sess._close_part(cut)
+    for f in glob.glob(os.path.join(sess.dir, "chunk_*")):
+        idx, _kind = parse_chunk(os.path.splitext(f)[0] + ".wav")
+        if idx is not None and idx >= first_idx:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    m = read_json(manifest_path(sess.dir), {})
+    m["parts"] = [p for p in (m.get("parts") or []) if p["start_idx"] < first_idx] or parts[:1]
+    write_json(manifest_path(sess.dir), m)
+    sess._gap_from, sess._gap_reason = cut, "skipped"  # the meeting ends where the skipped part began
+    slog(sess.dir, logging.INFO, "skip requested: only the current part (from %s) deleted, the earlier "
+         "meeting is kept", f"{cut:%H:%M:%S}")
+    end_session(sess)
+    popup("Đã BỎ QUA cuộc gọi hiện tại (không ghi, không tạo biên bản).\n\n"
+          "Cuộc họp trước đó vẫn được giữ và sẽ có biên bản như bình thường.", 0x40, defer=False)
+
+
 def read_skip_flag():
     """(target, age_sec) of a pending skip request, or (None, 0). target = "next" for the
     Desktop shortcut, or the stamp of the meeting the user answered "No" for."""
@@ -2396,7 +2425,10 @@ def watch():
                     sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
             elif sess is not None and sess.paused_at is None and off_cnt == 0:  # in the call now
                 remove_skip_flag()
-                skip_session(sess)
+                if len(read_json(manifest_path(sess.dir), {}).get("parts") or []) > 1:
+                    skip_current_part(sess)                    # merged call: keep the earlier meeting
+                else:
+                    skip_session(sess)
                 sess, on_cnt, off_cnt, skip_block = None, 0, 0, True
             elif sess is not None:
                 # Already left this meeting (waiting for a rejoin): the user is preparing for the
