@@ -1454,6 +1454,49 @@ def drop_echo(sess_dir, segs, window=ECHO_WINDOW_SEC):
     return kept
 
 
+def silence_muted_audio(sess_dir, started, muted):
+    """Overwrite the mic WAV samples recorded while muted in Teams with silence (after
+    transcription), so what stays on disk matches the transcript: private talk is not kept."""
+    import numpy as np
+    spans = []
+    for iv in muted or []:
+        try:
+            spans.append(((datetime.datetime.fromisoformat(iv["from"]) - started).total_seconds(),
+                          (datetime.datetime.fromisoformat(iv["to"]) - started).total_seconds()))
+        except (KeyError, ValueError):
+            pass
+    if not spans:
+        return
+    total = 0.0
+    for wav in chunk_wavs(sess_dir):
+        if parse_chunk(wav)[1] != "mic":
+            continue
+        try:
+            off = chunk_offset(wav)
+            with wave.open(wav, "rb") as r:
+                params, frames = r.getparams(), r.readframes(r.getnframes())
+            rate, ch = params.framerate, params.nchannels
+            a = np.frombuffer(frames, np.int16).copy()
+            n = len(a) // ch
+            hit = False
+            for s0, s1 in spans:
+                i0, i1 = max(0, int((s0 - off) * rate)), min(n, int((s1 - off) * rate))
+                if i1 > i0 and a[i0 * ch:i1 * ch].any():
+                    a[i0 * ch:i1 * ch] = 0
+                    total += (i1 - i0) / rate
+                    hit = True
+            if hit:
+                tmp = wav + ".tmp"
+                with wave.open(tmp, "wb") as w:
+                    w.setparams(params)
+                    w.writeframes(a.tobytes())
+                os.replace(tmp, wav)
+        except Exception as e:
+            slog(sess_dir, logging.WARNING, "could not silence muted audio in %s: %s", os.path.basename(wav), e)
+    if total:
+        slog(sess_dir, logging.INFO, "mic audio recorded while muted in Teams erased (%.0f s)", total)
+
+
 def drop_muted(sess_dir, segs, started, muted):
     """Drop "Tôi" (mic) segments whose middle falls in an interval muted in Teams: private
     talk while muted must not reach the recap / Claude."""
@@ -2064,6 +2107,7 @@ def finalize_session(sess_dir, force=False):
     segs = drop_outside_meeting(sess_dir, segs, started, ended, m.get("gaps"))
     segs = drop_echo(sess_dir, segs)
     segs = drop_muted(sess_dir, segs, started, m.get("muted"))
+    silence_muted_audio(sess_dir, started, m.get("muted"))
     merged = merge_segments(segs)
     free_model_if_idle()
     # chunks also hold the ~30 s recorded after leaving (dropped above): never report more
