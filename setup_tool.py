@@ -344,7 +344,8 @@ def status(lines=15):
     _ok(os.path.exists(VENV_PY), f"python venv {VENV_PY}", "run scripts\\install.cmd")
     _ok(os.path.exists(SETTINGS), f"settings {SETTINGS}", "run scripts\\install.cmd")
     print(f"        chunk_min={os.environ.get('MR_CHUNK_MIN') or s.get('chunk_min') or 10}, "
-          f"end_grace_min={s.get('end_grace_min') or 5}, model={model}, audio_keep_days={s.get('audio_keep_days') or 7}")
+          f"end_grace_min={s.get('end_grace_min') or 5}, model={model}, language={s.get('language') or 'auto'}, "
+          f"audio_keep_days={s.get('audio_keep_days') or 7}")
     _ok(_hf_model_cached(model), f"Whisper model {model} downloaded", "run scripts\\install.cmd")
     claude = shutil.which("claude") or os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe")
     _ok(os.path.exists(claude), f"Claude Code CLI ({claude})", "install Claude Code, see README")
@@ -378,6 +379,11 @@ def status(lines=15):
     procs = recorder_processes()
     if procs is not None:
         _ok(len(procs) > 0, f"{len(procs)} recorder process(es) running", "run scripts\\restart.cmd")
+
+    wavs = glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "chunk_*.wav"))
+    size = sum(os.path.getsize(w) for w in wavs if os.path.exists(w))
+    print(f"        audio on disk: {size / 1e9:.1f} GB in {len(wavs)} file(s) "
+          f"(deleted automatically after audio_keep_days)")
 
     print(f"\nLatest meetings ({os.path.join(base, 'data')}):")
     mans = sorted(glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "session.json")),

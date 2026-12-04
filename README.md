@@ -1,6 +1,6 @@
 # Local Meeting Scribe: Teams Meeting Recorder
 
-Tự động **ghi âm cuộc họp Microsoft Teams** → **chép lời tiếng Việt bằng Whisper chạy ngay trên máy** → **Claude viết biên bản**, kết quả là **một file HTML duy nhất** cho mỗi cuộc họp.
+Tự động **ghi âm cuộc họp Microsoft Teams** → **chép lời (tự nhận tiếng Việt / tiếng Anh, kể cả xen kẽ) bằng Whisper chạy ngay trên máy** → **Claude viết biên bản bằng tiếng Việt**, kết quả là **một file HTML duy nhất** cho mỗi cuộc họp.
 Không cần bot vào phòng họp, không cần là host, âm thanh không rời khỏi máy.
 Cài đặt và vận hành **chỉ bằng Command Prompt (cmd)**: không cần PowerShell, không cần quyền admin.
 
@@ -44,7 +44,7 @@ Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được gi
 | **Một file HTML** cho người đọc | `Documents\MeetingNotes\YYYY\MM\DD\Recap_*.html`: biên bản, transcript gốc (thu gọn), link tới thư mục dữ liệu. Claude lỗi thì HTML vẫn có transcript kèm cảnh báo |
 | Dữ liệu và log để trace | Audio, transcript, log từng cuộc họp ở `data\YYYY\MM\DD\<giờ>\`; log ứng dụng theo ngày ở `logs\YYYY\MM\` |
 | Tự chạy, tự hồi phục | Task Scheduler (khi đăng nhập + kiểm tra mỗi 5 phút) → tiến trình giám sát → tiến trình ghi. Máy chặn Task Scheduler thì tự chuyển sang khóa registry `Run` |
-| Riêng tư | Âm thanh không rời máy, tự xóa sau 7 ngày nếu xử lý thành công. Chỉ phần chữ của transcript được gửi lên Anthropic qua Claude Code |
+| Riêng tư | Âm thanh không rời máy, tự xóa định kỳ sau 7 ngày (file chữ được giữ). Chỉ phần chữ của transcript được gửi lên Anthropic qua Claude Code |
 
 ## Cách hoạt động
 
@@ -301,10 +301,10 @@ setup_tool.py register | unregister | start | stop | restart | status | set KEY 
 |---|---|---|
 | `recording` / `paused` | Đang ghi / đang chờ 5 phút xem có vào lại không | Script bị tắt ở trạng thái này → lần chạy sau nhận lại (nếu chưa quá 5 phút) hoặc chốt luôn |
 | `processing` | Đang chép lời / viết biên bản | Bị gián đoạn → lần chạy sau làm tiếp (tối đa 3 lần) |
-| `done` | Thành công | Audio tự xóa sau `audio_keep_days` ngày |
-| `partial` | Có biên bản nhưng một số đoạn lỗi chép lời 3 lần (HTML ghi rõ đoạn nào) | Audio được **giữ lại**; chạy `reprocess.cmd` để thử lại |
+| `done` | Thành công | Audio tự xóa sau `audio_keep_days` ngày (áp dụng cho mọi trạng thái, xem mục Dọn audio) |
+| `partial` | Có biên bản nhưng một số đoạn lỗi chép lời 3 lần (HTML ghi rõ đoạn nào) | Audio của đoạn lỗi được **giữ 30 ngày**; chạy `reprocess.cmd` để thử lại |
 | `recap_failed` | Có transcript nhưng Claude lỗi; HTML chỉ có transcript + cảnh báo | Tự thử lại khi khởi động lại; hoặc `reprocess.cmd` |
-| `no_speech` | Không nhận ra câu nói nào (chuông, âm báo, cuộc gọi trống): **không tạo HTML, không thông báo** | Dữ liệu vẫn giữ trong `data\` để tra lại |
+| `no_speech` | Không nhận ra câu nói nào (chuông, âm báo, cuộc gọi trống): **không tạo HTML, không thông báo** | Phần chữ vẫn giữ trong `data\` để tra lại; audio xóa theo lịch |
 
 ---
 
@@ -317,8 +317,8 @@ Mở `settings.ini` trong thư mục cài bằng Notepad, sửa, rồi chạy `s
 | `chunk_min` | `5` | `MR_CHUNK_MIN` | Độ dài mỗi file ghi âm (phút, tối thiểu 0,5). Mỗi file được chép lời ngay khi đóng, nên biên bản chỉ cần chờ đoạn cuối |
 | `end_grace_min` | `3` | `MR_END_GRACE_MIN` | Chờ bao nhiêu phút sau khi Teams nhả âm thanh trước khi chốt cuộc họp |
 | `model` | `large-v3` | `MR_MODEL` | `large-v3-turbo` cho máy chỉ có CPU |
-| `language` | `vi` | `MR_LANG` | Ngôn ngữ chép lời (`en`, `ja`...) |
-| `audio_keep_days` | `7` | `MR_AUDIO_KEEP_DAYS` | Giữ audio cuộc họp thành công bao nhiêu ngày. `0` = xóa ngay, `-1` = giữ mãi. Cuộc họp lỗi luôn giữ audio |
+| `language` | `auto` | `MR_LANG` | Ngôn ngữ chép lời. `auto` = tự nhận từng đoạn ~30 giây (họp tiếng Việt, tiếng Anh hoặc xen kẽ). Có thể ép cố định `vi`, `en`, `ja`... Biên bản **luôn viết bằng tiếng Việt** (giữ nguyên tên riêng, thuật ngữ tiếng Anh) |
+| `audio_keep_days` | `7` | `MR_AUDIO_KEEP_DAYS` | Giữ audio bao nhiêu ngày sau cuộc họp. `0` = xóa ngay khi xử lý xong, `-1` = giữ mãi. Xem mục Dọn audio |
 | `notify` | `1` | `MR_NOTIFY` | Hiện thông báo "Biên bản đã sẵn sàng. Mở ngay?" (hoặc báo lỗi Claude) khi xong một cuộc họp |
 | `out_dir` | `%USERPROFILE%\Documents\MeetingNotes` | `MR_OUT_DIR` | Nơi chứa file HTML |
 | `home` | thư mục cài | `MR_HOME` | Nơi chứa `data\` và `logs\` |
@@ -361,6 +361,18 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 - **Tắt mic (mute) trong Teams không làm script ngừng ghi mic**, vì script mở mic trực tiếp từ Windows.
 - Luồng loa ghi **mọi âm thanh phát ra loa** (nhạc, video, âm báo), không riêng Teams.
 - Audio được giữ trên máy 7 ngày (mặc định) trong `data\`. Đặt `audio_keep_days = 0` nếu muốn xóa ngay sau khi xử lý xong.
+
+### Dọn audio định kỳ
+
+File audio nặng (~0,7 GB mỗi giờ cho mỗi kênh), file chữ rất nhẹ. Script tự dọn **khi khởi động và mỗi 6 giờ** (lúc không họp):
+
+| Loại file | Giữ bao lâu |
+|---|---|
+| Audio đã chép lời xong (mọi trạng thái: `done`, `no_speech`, `recap_failed`, `partial`, phiên bị bỏ dở) | `audio_keep_days` ngày (mặc định 7) |
+| Audio của đoạn chép lời bị lỗi (chưa có bản chữ, là bản duy nhất của lời nói đó) | 30 ngày, để còn chạy `reprocess.cmd` |
+| Bản chữ (`chunk_*.json`, `transcript.md`), biên bản HTML, log | Giữ mãi (vài KB mỗi cuộc họp) |
+
+Không bao giờ xóa audio của cuộc họp đang ghi hoặc đang xử lý. `scripts\status.cmd` hiện dung lượng audio đang chiếm.
 - Phần chữ của transcript được gửi lên Anthropic qua Claude Code. Âm thanh thì không rời máy.
 
 **Kỹ thuật**

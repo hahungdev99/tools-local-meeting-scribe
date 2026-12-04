@@ -74,12 +74,19 @@ BASE_DIR = _cfg("home", "MR_HOME", _SCRIPT_DIR)
 OUT_DIR = _cfg("out_dir", "MR_OUT_DIR", os.path.join(HOME, "Documents", "MeetingNotes"))  # only .html
 DATA_DIR = os.path.join(BASE_DIR, "data")   # audio chunks, transcripts, session logs
 LOG_DIR = os.path.join(BASE_DIR, "logs")    # daily app logs
-LANGUAGE = _cfg("language", "MR_LANG", "vi")
+LANGUAGE = _cfg("language", "MR_LANG", "auto").strip().lower() or "auto"
+# "auto": Whisper detects the language of every ~30 s window (meetings in Vietnamese, English or
+# both); the recap itself is always written in Vietnamese.
+AUTO_LANG = LANGUAGE in ("auto", "multi", "multilingual")
 MODEL = _cfg("model", "MR_MODEL", "large-v3")              # "large-v3-turbo" for CPU-only machines
 CHUNK_MIN = float(_cfg("chunk_min", "MR_CHUNK_MIN", "10", cli="--chunk-min"))
 CHUNK_SEC = max(30, int(CHUNK_MIN * 60))
 END_GRACE_SEC = max(0, int(float(_cfg("end_grace_min", "MR_END_GRACE_MIN", "5")) * 60))
 AUDIO_KEEP_DAYS = int(_cfg("audio_keep_days", "MR_AUDIO_KEEP_DAYS", "7"))  # -1 forever, 0 delete when done
+# Audio of a chunk that could NOT be transcribed is the only copy of that speech, so it is kept
+# longer (for a manual reprocess), but not forever: WAVs are ~0.7 GB per hour per track.
+FAILED_AUDIO_KEEP_DAYS = 30
+STALE_SESSION_DAYS = 2     # a recording/paused/processing session untouched this long is abandoned
 NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() in ("1", "true", "yes")  # popup when a recap is ready
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
@@ -89,6 +96,7 @@ MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
 
 SPEAKER_LABEL = {"speaker": "Người khác", "mic": "Tôi"}
+WEEKDAY_VI = ("Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật")
 TERMINAL_STATUS = ("done", "partial", "discarded", "no_speech")
 CREATE_NO_WINDOW = 0x08000000
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
@@ -783,11 +791,13 @@ def _is_hallucination(seg):
     return seg.compression_ratio > 2.6  # heavy repetition loop
 
 
-def transcribe_file(path, speaker):
-    """Returns [(start, end, speaker, text)] relative to the file, hallucinations dropped."""
+def transcribe_file(path, speaker, info_out=None):
+    """Returns [(start, end, speaker, text)] relative to the file, hallucinations dropped.
+    info_out (dict, optional) receives the detected language."""
     if not os.path.exists(path) or os.path.getsize(path) < 50_000:
         return []
-    segs, _ = get_model().transcribe(path, language=LANGUAGE, beam_size=5,
+    lang_opts = {"language": None, "multilingual": True} if AUTO_LANG else {"language": LANGUAGE}
+    segs, info = get_model().transcribe(path, beam_size=5, **lang_opts,
                                      vad_filter=True,
                                      vad_parameters={"min_silence_duration_ms": 700},
                                      condition_on_previous_text=False,
@@ -804,6 +814,9 @@ def transcribe_file(path, speaker):
         out.append((s.start, s.end, speaker, txt))
     if dropped:
         log.info("%s: dropped %d hallucinated segments", os.path.basename(path), dropped)
+    if info_out is not None and AUTO_LANG and out:
+        info_out["language"] = info.language
+        info_out["language_probability"] = round(info.language_probability, 2)
     return out
 
 
@@ -870,16 +883,19 @@ def transcribe_chunk(sess_dir, wav):
     t0 = time.time()
     try:
         offset, dur = chunk_offset(wav), wav_duration(wav)
-        segs = transcribe_file(wav, SPEAKER_LABEL[kind])
+        info = {}
+        segs = transcribe_file(wav, SPEAKER_LABEL[kind], info)
         peak, rms = audio_level(wav)
         data = {"offset": round(offset, 2), "duration": round(dur, 2), "peak": peak, "rms": rms,
+                **info,
                 "segments": [[round(st + offset, 2), round(en + offset, 2), spk, txt]
                              for st, en, spk, txt in segs]}
         write_json(jpath, data)
         if os.path.exists(epath):
             os.remove(epath)
-        slog(sess_dir, logging.INFO, "%s: %d segs (%.0fs audio, %.0fs)",
-             os.path.basename(wav), len(segs), dur, time.time() - t0)
+        slog(sess_dir, logging.INFO, "%s: %d segs (%.0fs audio, %.0fs)%s",
+             os.path.basename(wav), len(segs), dur, time.time() - t0,
+             f" lang={info['language']}" if info.get("language") else "")
         return data
     except Exception as e:
         write_json(epath, {"attempts": attempts + 1, "error": str(e), "at": iso(now()),
@@ -909,7 +925,8 @@ def merge_segments(segs, gap=4.0, max_sec=60.0, max_chars=700):
 # business format (Atlassian / Asana): one owner + one due date per action, open questions
 # kept apart from decisions, neutral past-tense summary per topic.
 RECAP_PROMPT = """Bạn là thư ký cuộc họp chuyên nghiệp. Dưới đây là transcript tự động (Whisper) của một
-cuộc họp tiếng Việt trên Microsoft Teams. Transcript có thể sai chính tả, tên riêng, thuật ngữ.
+cuộc họp trên Microsoft Teams. Cuộc họp có thể nói tiếng Việt, tiếng Anh hoặc xen kẽ cả hai; transcript
+giữ nguyên ngôn ngữ gốc. Transcript có thể sai chính tả, tên riêng, thuật ngữ.
 "Tôi" là người ghi biên bản (mic), "Người khác" là những người còn lại (không tách được từng người).
 
 Viết biên bản theo mẫu "Action-Oriented Minutes", bằng tiếng Việt, định dạng Markdown,
@@ -932,8 +949,9 @@ bày/thảo luận, viết ở thì quá khứ, trung lập, không ghi ai nói 
 ## Việc cần làm
 | Việc | Người phụ trách | Hạn |
 |---|---|---|
-<mỗi việc bắt đầu bằng động từ; ĐÚNG một người/bộ phận phụ trách; hạn ghi rõ nếu có, nếu transcript
-không nói thì ghi "Chưa rõ". Chỉ ghi việc được giao/thống nhất trong cuộc họp; việc bạn suy ra từ
+<mỗi việc bắt đầu bằng động từ; ĐÚNG một người/bộ phận phụ trách; hạn ghi đúng như
+trong cuộc họp (vd "thứ Sáu", "tuần sau", "trước 15/12"), KHÔNG tự quy đổi thứ/tuần ra ngày tháng;
+nếu transcript không nói thì ghi "Chưa rõ". Chỉ ghi việc được giao/thống nhất trong cuộc họp; việc bạn suy ra từ
 nội dung (không ai giao) thì thêm "(gợi ý)" ở cuối cột Việc. Nếu không có việc nào: một dòng
 "Không có việc được giao" | – | –>
 
@@ -949,6 +967,9 @@ chỗ mơ hồ. Nếu transcript rõ ràng thì ghi "Transcript rõ ràng, khôn
 
 Quy tắc bắt buộc:
 - Chỉ dùng thông tin có trong transcript, tuyệt đối không bịa tên người, số liệu, ngày tháng.
+- Biên bản LUÔN viết bằng tiếng Việt, kể cả khi cuộc họp nói hoàn toàn bằng tiếng Anh: dịch nội dung
+  sang tiếng Việt tự nhiên; giữ nguyên tên riêng, tên sản phẩm/hệ thống, thuật ngữ chuyên môn tiếng
+  Anh thông dụng (có thể ghi nghĩa tiếng Việt trong ngoặc ở lần đầu nếu cần).
 - Phân biệt rõ: "Nội dung chính" = đã trình bày/thảo luận; "Quyết định" = đã chốt; "Việc cần làm" = ai làm gì.
 - Khoảng cách giữa các mốc thời gian trong transcript chỉ là lúc không ai nói (im lặng, đang thao tác
   màn hình), KHÔNG phải mất âm thanh. Chỉ ghi "thiếu âm thanh" khi phần đầu transcript có dòng
@@ -1115,8 +1136,10 @@ def check_token_expiry():
             None, text, "Teams Meeting Recorder", 0x30 | 0x40000 | 0x10000), daemon=True).start()
 
 
-def delete_audio(sess_dir):
+def delete_audio(sess_dir, transcribed_only=False):
     for p in chunk_wavs(sess_dir):
+        if transcribed_only and not os.path.exists(p[:-4] + ".json"):
+            continue  # transcription failed: this WAV is the only copy of the speech
         try:
             os.remove(p)
         except OSError:
@@ -1153,6 +1176,7 @@ def finalize_session(sess_dir, force=False):
     audio = {"speaker": 0.0, "mic": 0.0}        # seconds of audio per track
     peaks = {"speaker": [], "mic": []}          # loudest sample per chunk (None if unknown)
     items = chunk_items(sess_dir)
+    langs = {}  # detected language -> number of chunks (language = auto)
     for wav in items:
         _idx, kind = parse_chunk(wav)
         r = transcribe_chunk(sess_dir, wav)
@@ -1163,6 +1187,8 @@ def finalize_session(sess_dir, force=False):
             failed.append(f"{SPEAKER_LABEL[kind]} {fmt_ts(off)}–{fmt_ts(off + dur)}")
         else:
             segs.extend(r["segments"])
+            if r.get("language"):
+                langs[r["language"]] = langs.get(r["language"], 0) + 1
             audio[kind] += float(r.get("duration") or 0)
             peaks[kind].append(r.get("peak"))
     merged = merge_segments(segs)
@@ -1204,7 +1230,7 @@ def finalize_session(sess_dir, force=False):
 
     slog(sess_dir, logging.INFO, "all %d chunk files processed (%d failed) -> Claude recap",
          len(items), len(failed))
-    when_full = (f"{started:%d/%m/%Y}, {started:%H:%M}–{ended:%H:%M} "
+    when_full = (f"{WEEKDAY_VI[started.weekday()]}, {started:%d/%m/%Y}, {started:%H:%M}–{ended:%H:%M} "
                  f"({max(1, round(m['duration'] / 60))} phút)")
     if not merged and not failed:
         # nothing was said (ringing, notification sounds, an empty call): no html, no popup;
@@ -1250,14 +1276,15 @@ def finalize_session(sess_dir, force=False):
     else:
         status = "done"
     m.update(status=status, html=html_path, segments=len(merged), failed_chunks=failed,
-             audio_sec=round(audio_sec), silent_tracks=silent, finalized=iso(now()))
+             audio_sec=round(audio_sec), silent_tracks=silent, finalized=iso(now()),
+             languages=langs or None)
     write_json(mp, m)
     slog(sess_dir, logging.INFO if status == "done" else logging.WARNING,
          "finalized: status=%s, %d segs, html=%s", status, len(merged), html_path)
     if not force:  # background meetings only; manual reprocess prints the result itself
         notify(status, html_path, when)
-    if status == "done" and AUDIO_KEEP_DAYS == 0:
-        delete_audio(sess_dir)
+    if AUDIO_KEEP_DAYS == 0:
+        delete_audio(sess_dir, transcribed_only=True)
     return html_path
 
 
@@ -1286,21 +1313,59 @@ def _last_activity(sess_dir):
     return datetime.datetime.fromtimestamp(last)
 
 
+def _audio_cleanup_eligible(sess_dir, m):
+    """True when nothing will write or re-transcribe this session's audio automatically anymore."""
+    st = m.get("status")
+    if st in TERMINAL_STATUS or st == "recap_failed" or m.get("finalize_attempts", 0) >= MAX_ATTEMPTS:
+        return True
+    # recording / paused / processing: only if abandoned (crash long ago, never adopted)
+    return now() - _last_activity(sess_dir) > datetime.timedelta(days=STALE_SESSION_DAYS)
+
+
 def cleanup_audio():
-    """Delete audio of successfully processed meetings older than AUDIO_KEEP_DAYS.
-    Audio of failed/partial meetings is kept for troubleshooting."""
+    """Periodic audio retention (runs at start and every 6 h while idle). Text (chunk JSON,
+    transcript, html) is always kept; it is enough to rebuild a recap.
+    - transcribed chunk WAV: deleted AUDIO_KEEP_DAYS after the meeting, whatever the status
+      (done, no_speech, recap_failed, partial, abandoned)
+    - WAV whose transcription failed (no chunk JSON): kept FAILED_AUDIO_KEEP_DAYS for a manual
+      reprocess, then deleted too."""
     if AUDIO_KEEP_DAYS < 0:
         return
-    cutoff = now() - datetime.timedelta(days=AUDIO_KEEP_DAYS)
+    keep = datetime.timedelta(days=AUDIO_KEEP_DAYS)
+    keep_failed = datetime.timedelta(days=max(AUDIO_KEEP_DAYS, FAILED_AUDIO_KEEP_DAYS))
+    freed = 0
     for d in all_sessions():
-        m = read_json(manifest_path(d), {})
-        if m.get("status") != "done" or not m.get("ended") or not chunk_wavs(d):
+        wavs = chunk_wavs(d)
+        if not wavs:
             continue
-        if datetime.datetime.fromisoformat(m["ended"]) < cutoff:
-            delete_audio(d)
+        try:
+            m = read_json(manifest_path(d), {})
+            if not _audio_cleanup_eligible(d, m):
+                continue
+            age = now() - _last_activity(d)
+        except (OSError, ValueError):
+            continue  # no/unreadable session.json: leave it alone
+        if age < keep:
+            continue
+        removed = []
+        for w in wavs:
+            done = os.path.exists(w[:-4] + ".json")
+            if done or age >= keep_failed:
+                try:
+                    size = os.path.getsize(w)
+                    os.remove(w)
+                    freed += size; removed.append(w)
+                except OSError:
+                    pass
+        if removed:
+            left = len(wavs) - len(removed)
             m["audio_deleted"] = iso(now())
             write_json(manifest_path(d), m)
-            slog(d, logging.INFO, "audio deleted (older than %d days)", AUDIO_KEEP_DAYS)
+            slog(d, logging.INFO, "audio deleted: %d file(s), older than %d days%s", len(removed),
+                 AUDIO_KEEP_DAYS, f"; {left} untranscribed file(s) kept until {FAILED_AUDIO_KEEP_DAYS} days"
+                 if left else "")
+    if freed:
+        log.info("audio cleanup freed %.1f GB", freed / 1e9)
 
 
 # ---------------- background worker ----------------
