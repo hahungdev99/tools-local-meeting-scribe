@@ -1573,7 +1573,9 @@ def finalize_session(sess_dir, force=False):
     segs = drop_outside_meeting(sess_dir, segs, started, ended, m.get("gaps"))
     merged = merge_segments(segs)
     free_model_if_idle()
-    audio_sec = max(audio.values())
+    # chunks also hold the ~30 s recorded after leaving (dropped above): never report more
+    # audio than the meeting itself lasted
+    audio_sec = min(max(audio.values()), max(0, m["duration"]))
 
     when = f"{started:%d/%m/%Y %H:%M}"
     gap_lines = []
