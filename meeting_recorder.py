@@ -147,7 +147,8 @@ NOTIFY = _cfg("notify", "MR_NOTIFY", "1").lower() not in ("0", "false", "no", "o
 DROP_MUTED = _cfg("drop_muted_speech", "MR_DROP_MUTED", "1").lower() not in ("0", "false", "no", "off")
 # ask "record and summarize this meeting?" when a meeting starts (no answer = record)
 ASK_CONSENT = _cfg("ask_consent", "MR_ASK_CONSENT", "1").lower() not in ("0", "false", "no", "off")
-CONSENT_TIMEOUT_SEC = int(_num("consent_timeout_sec", "MR_CONSENT_TIMEOUT_SEC", 60, lo=5))  # popup when a recap is ready
+CONSENT_TIMEOUT_SEC = int(_num("consent_timeout_sec", "MR_CONSENT_TIMEOUT_SEC", 60, lo=5))
+CONSENT_DELAY_SEC = int(_num("consent_delay_sec", "MR_CONSENT_DELAY_SEC", 45, lo=0))  # ask after this long in the call  # popup when a recap is ready
 MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
@@ -2344,16 +2345,21 @@ SKIPPED_TEXT = ("Đã BỎ QUA cuộc họp này: không ghi âm, không tạo b
                 "xóa).\n\nCuộc họp sau sẽ được ghi bình thường.")
 
 
-CONSENT_TEXT = ("Teams vừa vào cuộc họp / cuộc gọi.\n\n"
-                "Bạn có muốn GHI ÂM và TÓM TẮT cuộc họp này không?\n\n"
-                "   Yes (Có): ghi âm và tạo biên bản như bình thường\n"
-                "   No (Không): không ghi, xóa phần vừa ghi\n\n"
-                "Không trả lời thì sau {sec} giây sẽ tự động GHI ÂM.")
+CONSENT_TEXT = ("Bạn đang trong một cuộc họp / cuộc gọi Teams.\n"
+                "Có GHI ÂM và TÓM TẮT cuộc họp này không?\n\n"
+                "Không ghi: xóa phần vừa ghi, không tạo biên bản.\n"
+                "Không trả lời (hoặc đóng thông báo) = tự động ghi âm.")
+
+
+def consent_key(sess):
+    return "consent:" + sess.stamp
 
 
 def ask_consent(sess):
-    """Ask at the start of a meeting (non-blocking). Recording already runs; "No" writes a skip
-    flag bound to THIS meeting, handled by the watch loop. No answer = keep recording."""
+    """Ask once the call has lasted CONSENT_DELAY_SEC (non-blocking). Recording already runs
+    from the start; "No" writes a skip flag bound to THIS meeting, handled by the watch loop.
+    No answer / closed card = keep recording. The card is closed when the call ends."""
+    sess.consent_asked = True
     if not ASK_CONSENT:
         return
     stamp = sess.stamp
@@ -2365,12 +2371,13 @@ def ask_consent(sess):
         except OSError:
             log.exception("could not write skip flag")
     slog(sess.dir, logging.INFO, "asking the user whether to record this meeting (%ds)", CONSENT_TIMEOUT_SEC)
-    popup(CONSENT_TEXT.format(sec=CONSENT_TIMEOUT_SEC), 0x04 | 0x20, on_no=_no, defer=False,
-          default_yes=True, timeout_ms=CONSENT_TIMEOUT_SEC * 1000)
+    popup(CONSENT_TEXT, 0x04 | 0x20, on_no=_no, defer=False, default_yes=True,
+          timeout_ms=CONSENT_TIMEOUT_SEC * 1000, key=consent_key(sess), labels=("Có, ghi âm", "Không ghi"))
 
 
 def skip_session(sess, quiet=False):
     """User asked not to record this meeting: stop and delete everything recorded so far."""
+    close_popup(consent_key(sess))
     sess.on_chunk = None  # the last chunks must not be queued for transcription
     try:
         sess._close_part()
@@ -2486,6 +2493,7 @@ def check_silent_tracks(sess):
 
 def end_session(sess):
     """Meeting over for good: finalize (or discard a too-short call)."""
+    close_popup(consent_key(sess))
     try:
         record_mute(sess, final=True)
     except Exception:
@@ -2677,8 +2685,10 @@ def watch():
                         slog(sess.dir, logging.INFO, "meeting detected -> recording")
                         if continuing:
                             continuing = False  # follow-up of a 4-h meeting: already answered
-                        else:
-                            ask_consent(sess)
+                            sess.consent_asked = True
+                        else:  # asked after CONSENT_DELAY_SEC: rings / 20-s calls never ask
+                            sess.consent_due = time.time() + CONSENT_DELAY_SEC
+                            sess.consent_asked = False
             elif sess.paused_at is None:                       # recording (or broken)
                 off_cnt = 0 if active else off_cnt + 1
                 if active:
@@ -2733,6 +2743,12 @@ def watch():
                     last_clean = 0  # check the audio size cap right after each meeting
             if sess is not None:
                 record_mute(sess)
+            if sess is not None and sess.paused_at is None and not getattr(sess, "consent_asked", True) \
+                    and active and time.time() >= getattr(sess, "consent_due", 0):
+                ask_consent(sess)
+            if sess is not None and sess.paused_at is not None and not getattr(sess, "_consent_closed", False):
+                sess._consent_closed = True
+                close_popup(consent_key(sess))  # call over: an unanswered question is moot
             if sess is not None and sess.pa is not None and sess.paused_at is None:
                 check_silent_tracks(sess)
                 if t - last_disk > 60:                         # free space, once a minute
