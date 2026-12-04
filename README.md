@@ -19,6 +19,7 @@ Cài đặt và vận hành **chỉ bằng Command Prompt (cmd)**: không cần 
    - Có thể chọn ghi thử 60 giây để kiểm tra.
 3. **Xong.** Từ nay cứ họp Teams (app desktop) bình thường:
    - Không cần mở hay bật gì, kể cả sau khi khởi động lại máy.
+   - Khi vào họp sẽ hiện câu hỏi **"Bạn có muốn GHI ÂM và TÓM TẮT cuộc họp này không?"**: **Yes** = ghi như bình thường, **No** = không ghi (cuộc gọi nhanh, chuyện riêng). Không bấm gì thì sau 60 giây tự động ghi.
    - Vài phút sau khi rời họp sẽ hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"**
    - Trên Desktop có 3 lối tắt: **"Biên bản cuộc họp"** (mở thư mục biên bản), **"Kiểm tra ghi âm cuộc họp"** (khi nghi có lỗi: chụp màn hình cửa sổ này gửi người hỗ trợ) và **"Bỏ qua cuộc họp này (không ghi âm)"** (cuộc họp riêng tư: bấm đúp, phần đã ghi bị xóa, không có biên bản).
    - Có sự cố (không mở được mic, đổi tai nghe mà không ghi được, ổ đĩa đầy...) sẽ hiện thông báo **ngay trong lúc họp** để bạn sửa kịp.
@@ -327,6 +328,9 @@ Mở `settings.ini` trong thư mục cài bằng Notepad, sửa, rồi chạy `s
 | `language` | `auto` | `MR_LANG` | Ngôn ngữ chép lời. `auto` = tự nhận từng đoạn ~30 giây (họp tiếng Việt, tiếng Anh hoặc xen kẽ). Có thể ép cố định `vi`, `en`, `ja`... Biên bản **luôn viết bằng tiếng Việt** (giữ nguyên tên riêng, thuật ngữ tiếng Anh) |
 | `audio_keep_days` | `7` | `MR_AUDIO_KEEP_DAYS` | Giữ audio bao nhiêu ngày sau cuộc họp. `0` = xóa ngay khi xử lý xong, `-1` = giữ mãi. Xem mục Dọn audio |
 | `audio_max_gb` | `20` | `MR_AUDIO_MAX_GB` | Tổng dung lượng audio tối đa; vượt thì xóa file cũ nhất trước. `0` = không giới hạn |
+| `ask_consent` | `1` | `MR_ASK_CONSENT` | Hỏi "có ghi âm và tóm tắt cuộc họp này không?" khi vào họp (Yes/No; không trả lời = ghi). `0` = không hỏi |
+| `consent_timeout_sec` | `60` | `MR_CONSENT_TIMEOUT_SEC` | Sau bao nhiêu giây không trả lời thì câu hỏi tự đóng và ghi âm |
+| `drop_muted_speech` | `1` | `MR_DROP_MUTED` | Bỏ lời "Tôi" nói trong lúc đang tắt mic trên Teams (đọc nút mic của Teams) |
 | `notify` | `1` | `MR_NOTIFY` | Hiện thông báo "Biên bản đã sẵn sàng. Mở ngay?" (hoặc báo lỗi Claude) khi xong một cuộc họp |
 | `out_dir` | `%USERPROFILE%\Documents\MeetingNotes` | `MR_OUT_DIR` | Nơi chứa file HTML |
 | `home` | thư mục cài | `MR_HOME` | Nơi chứa `data\` và `logs\` |
@@ -366,7 +370,9 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 **Quyền riêng tư và tuân thủ**
 - Đây là **ghi âm cuộc họp**. Hãy **báo cho người tham dự** và tuân thủ quy định của công ty.
 - Script **không hiện diện trong phòng họp**, người khác không biết đang bị ghi.
-- **Tắt mic (mute) trong Teams không làm script ngừng ghi mic**, vì script mở mic trực tiếp từ Windows. Cuộc họp/cuộc gọi riêng tư: bấm đúp lối tắt **"Bỏ qua cuộc họp này (không ghi âm)"** trên Desktop (bấm trước khi vào họp cũng được, có hiệu lực 5 phút).
+- **Tắt mic (mute) trong Teams không làm script ngừng ghi mic** (script mở mic trực tiếp từ Windows), nhưng script đọc nút mic của Teams và **bỏ lời "Tôi" nói trong lúc đang tắt mic** khỏi transcript và biên bản (`drop_muted_speech`). Nếu không đọc được nút mic (Teams đổi giao diện), log ghi rõ và lời nói được giữ nguyên. Audio gốc vẫn nằm trên máy tới khi bị xóa theo lịch.
+- **Dùng loa laptop (không tai nghe)**: mic thu lại cả tiếng người khác phát ra loa. Script tự bỏ các câu bên "Tôi" trùng nội dung với câu bên "Người khác" trong khoảng ±3 giây, để việc của người khác không bị giao nhầm cho bạn. Đeo tai nghe vẫn cho kết quả tốt nhất.
+- Cuộc họp/cuộc gọi riêng tư: bấm đúp lối tắt **"Bỏ qua cuộc họp này (không ghi âm)"** trên Desktop (bấm trước khi vào họp cũng được, có hiệu lực 5 phút).
 - Luồng loa ghi **mọi âm thanh phát ra loa** (nhạc, video, âm báo), không riêng Teams.
 - Audio được giữ trên máy 7 ngày (mặc định) trong `data\`. Đặt `audio_keep_days = 0` nếu muốn xóa ngay sau khi xử lý xong.
 
