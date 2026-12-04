@@ -314,6 +314,48 @@ def teams_audio_active():
     return False
 
 
+def teams_window_titles():
+    """Titles of the visible top-level Teams windows (a meeting window usually carries the
+    meeting name). Collected per meeting to learn how to tell back-to-back meetings apart."""
+    import ctypes, ctypes.wintypes as wt, psutil
+    user32 = ctypes.windll.user32
+    pids = {p.pid for p in psutil.process_iter(["name"]) if (p.info["name"] or "").lower() in TEAMS_EXE}
+    titles = []
+
+    @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+    def _cb(h, _l):
+        pid = wt.DWORD()
+        user32.GetWindowThreadProcessId(h, ctypes.byref(pid))
+        if pid.value in pids and user32.IsWindowVisible(h):
+            n = user32.GetWindowTextLengthW(h)
+            if n:
+                b = ctypes.create_unicode_buffer(n + 1)
+                user32.GetWindowTextW(h, b, n + 1)
+                titles.append(b.value)
+        return True
+    if pids:
+        user32.EnumWindows(_cb, 0)
+    return sorted(set(titles))
+
+
+def track_teams_windows(sess):
+    """Log + store (session.json["teams_windows"]) every change of the Teams window titles
+    during a meeting. Diagnostic only: it does not change how meetings are split."""
+    try:
+        titles = teams_window_titles()
+    except Exception:
+        return
+    if titles == getattr(sess, "_titles", None):
+        return
+    sess._titles = titles
+    slog(sess.dir, logging.INFO, "Teams windows: %s", " || ".join(titles) or "(none)")
+    m = read_json(manifest_path(sess.dir), {})
+    hist = m.setdefault("teams_windows", [])
+    if len(hist) < 100:
+        hist.append({"t": iso(now()), "titles": titles})
+        write_json(manifest_path(sess.dir), m)
+
+
 def in_teams_call():
     try:
         if teams_audio_active():
@@ -1382,6 +1424,8 @@ def watch():
             last_token_check = datetime.date.today()
         try:
             active = in_teams_call()
+            if sess is not None:
+                track_teams_windows(sess)
             if sess is None:                                   # idle
                 on_cnt = on_cnt + 1 if active else 0
                 if on_cnt >= START_AFTER_POLLS:

@@ -33,9 +33,9 @@ Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được gi
 | Chức năng | Mô tả |
 |---|---|
 | Tự phát hiện cuộc họp | Mỗi 3 giây hỏi Windows Core Audio xem Teams có đang mở luồng loa/mic không (kể cả khi bạn tắt mic). Có ~6 giây là bắt đầu ghi |
-| Ghi âm 2 luồng, cắt theo phút | **Loa** (= "Người khác") và **mic** (= "Tôi") được ghi thành các file WAV dài `chunk_min` phút (**hiện để 2 phút để test**, dùng thật nên 10–20). File được xoay vòng giữa hai lần đọc buffer nên **không mất âm thanh giữa 2 file** |
+| Ghi âm 2 luồng, cắt theo phút | **Loa** (= "Người khác") và **mic** (= "Tôi") được ghi thành các file WAV dài `chunk_min` phút (mặc định **5 phút**). File được xoay vòng giữa hai lần đọc buffer nên **không mất âm thanh giữa 2 file** |
 | Chép lời song song với ghi âm | Một bên ghi, một bên chép: xong file nào, luồng nền đưa file đó vào `faster-whisper large-v3` (GPU hoặc CPU) trong khi vẫn ghi tiếp |
-| Chịu được rớt mạng | Teams mất âm thanh 30 giây → **tạm dừng ghi** (không ghi mic khi bạn đã rời họp). Vào lại trong **5 phút** → ghi tiếp vào **cùng cuộc họp** |
+| Chịu được rớt mạng | Teams mất âm thanh 30 giây → **tạm dừng ghi** (không ghi mic khi bạn đã rời họp). Vào lại trong **3 phút** → ghi tiếp vào **cùng cuộc họp** |
 | Chịu được cắm/rút tai nghe | Mỗi 3 giây kiểm tra: luồng ghi bị lỗi (thiết bị bị rút) hoặc Windows đổi loa/mic mặc định (cắm tai nghe, Bluetooth) → **tự mở lại thiết bị mới**, ghi tiếp vào cùng cuộc họp, chỉ mất vài giây. Thiết bị chưa sẵn sàng thì tự thử lại mỗi 3 giây |
 | Biên bản minh bạch | HTML ghi rõ **mọi khoảng không ghi âm được** (giờ, độ dài, lý do), "thời lượng họp" và "thời gian có âm thanh", và cảnh báo khi luồng loa hoặc mic im lặng cả cuộc họp |
 | Claude chỉ tóm tắt khi họp **thật sự** xong | Chỉ khi hết 5 phút chờ mà không vào lại, và mọi đoạn đã chép lời xong. Xem [Khi nào Claude được tóm tắt](#khi-nào-claude-được-tóm-tắt) |
@@ -76,12 +76,12 @@ Chép nốt đoạn cuối + gộp ──► transcript.md ──► claude -p �
 Cuộc họp dài thì file cứ sinh ra liên tục, nhưng **mỗi file chỉ được chép lời, không bao giờ kích hoạt Claude**. Claude chỉ chạy khi đủ cả các điều kiện sau:
 
 1. **Teams nhả hết loa/mic liên tục ≥ 30 giây.** Trong cuộc họp, luồng loa của Teams luôn mở kể cả khi mọi người im lặng hay bạn tắt mic, nên im lặng không bị hiểu nhầm là hết họp. Lúc này việc ghi **tạm dừng**.
-2. **Không quay lại trong `end_grace_min` phút** (mặc định 5). Rớt mạng, Teams treo, vào lại phòng: ghi tiếp vào **cùng cuộc họp**, HTML ghi chú "gián đoạn N lần".
+2. **Không quay lại trong `end_grace_min` phút** (mặc định 3). Rớt mạng, Teams treo, vào lại phòng: ghi tiếp vào **cùng cuộc họp**, HTML ghi chú "gián đoạn N lần".
 3. **Mọi đoạn đã chép lời xong.** Hàng đợi chỉ có một worker chạy lần lượt, nên việc tổng hợp luôn nằm sau mọi đoạn của cuộc họp đó. Trước khi gọi Claude, bước tổng hợp còn kiểm tra lại và chép nốt các đoạn còn thiếu.
 
 Log ghi rõ từng mốc: `chunk_00X closed -> transcription queued` → `Teams audio released -> recording paused` → (`Teams back -> recording resumed`) → `meeting over -> finalize queued` → `all N chunk files processed -> Claude recap` → `finalized`.
 
-Lưu ý: hai cuộc họp liền nhau cách nhau dưới 5 phút sẽ được gộp chung một biên bản. Giảm `end_grace_min` nếu bạn hay họp sát giờ.
+Lưu ý: hai cuộc họp liền nhau (rời cuộc A rồi vào cuộc B trong vòng `end_grace_min` phút) hiện **bị gộp chung một biên bản**. Đang thu thập tiêu đề cửa sổ Teams (`session.log`, dòng `Teams windows:`) để tự tách theo tên cuộc họp ở bản sau.
 
 ### Bạn sẽ thấy gì
 
@@ -314,8 +314,8 @@ Mở `settings.ini` trong thư mục cài bằng Notepad, sửa, rồi chạy `s
 
 | Khóa | Mặc định | Biến môi trường | Ý nghĩa |
 |---|---|---|---|
-| `chunk_min` | `2` (đang test) | `MR_CHUNK_MIN` | Độ dài mỗi file ghi âm (phút, tối thiểu 0,5). Dùng thật nên 10–20 |
-| `end_grace_min` | `5` | `MR_END_GRACE_MIN` | Chờ bao nhiêu phút sau khi Teams nhả âm thanh trước khi chốt cuộc họp |
+| `chunk_min` | `5` | `MR_CHUNK_MIN` | Độ dài mỗi file ghi âm (phút, tối thiểu 0,5). Mỗi file được chép lời ngay khi đóng, nên biên bản chỉ cần chờ đoạn cuối |
+| `end_grace_min` | `3` | `MR_END_GRACE_MIN` | Chờ bao nhiêu phút sau khi Teams nhả âm thanh trước khi chốt cuộc họp |
 | `model` | `large-v3` | `MR_MODEL` | `large-v3-turbo` cho máy chỉ có CPU |
 | `language` | `vi` | `MR_LANG` | Ngôn ngữ chép lời (`en`, `ja`...) |
 | `audio_keep_days` | `7` | `MR_AUDIO_KEEP_DAYS` | Giữ audio cuộc họp thành công bao nhiêu ngày. `0` = xóa ngay, `-1` = giữ mãi. Cuộc họp lỗi luôn giữ audio |
