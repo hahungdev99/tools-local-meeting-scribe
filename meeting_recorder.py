@@ -1704,22 +1704,198 @@ def notify(status, html_path, when):
         if status == "partial":
             text = f"Biên bản cuộc họp {when} đã sẵn sàng (một vài đoạn bị lỗi chép lời).\n\nMở ngay?"
         flags = 0x04 | 0x40  # MB_YESNO | MB_ICONINFORMATION
-    popup(text, flags, on_yes=lambda: os.startfile(html_path))
+    labels = ("Mở biên bản", "Để sau") if status in ("done", "partial") else ("Mở transcript", "Để sau")
+    popup(text, flags, on_yes=lambda: os.startfile(html_path), labels=labels)
 
 
 MB_TOPMOST, MB_DEFBUTTON2 = 0x40000, 0x100
 
 
-def _message_box(text, flags, timeout_ms=None):
-    """MessageBox; with timeout_ms it closes itself (MessageBoxTimeoutW, returns 32000)."""
+APP_TITLE = "Biên bản cuộc họp tự động"
+ID_OK, ID_CLOSE, ID_YES, ID_NO, ID_TIMEOUT = 1, 2, 6, 7, 32000
+
+
+class Notifier(threading.Thread):
+    """Small notification cards in the bottom-right corner (tkinter, one UI thread), instead of
+    a MessageBox in the middle of the screen: never takes the keyboard focus
+    (WS_EX_NOACTIVATE), stacks several cards, counts down, and can be closed from the code
+    (e.g. the consent question when the call ends). ask() blocks the calling thread only."""
+
+    def __init__(self):
+        super().__init__(daemon=True, name="notifier")
+        self.q = queue.Queue()
+        self.ready = threading.Event()
+        self.ok = False
+        self.cards = []
+
+    def run(self):
+        import ctypes
+        try:
+            import tkinter as tk
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                pass
+            self.tk = tk
+            self.root = tk.Tk()
+            self.root.withdraw()
+            self.ok = True
+        except Exception as e:
+            log.warning("notification window unavailable (%s): using message boxes", e)
+            self.ready.set()
+            return
+        self.ready.set()
+        self.root.after(100, self._poll)
+        self.root.mainloop()
+
+    # -- called from other threads
+    def ask(self, text, buttons, timeout_s=None, key=None):
+        ev, box = threading.Event(), {}
+
+        def done(code):
+            box["r"] = code
+            ev.set()
+        self.q.put(lambda: self._create(text, buttons, timeout_s, key, done))
+        while not ev.wait(1):
+            if _shutdown.is_set() or not self.is_alive():
+                return ID_TIMEOUT
+        return box["r"]
+
+    def close(self, key, code=ID_TIMEOUT):
+        self.q.put(lambda: [self._close(c, code) for c in list(self.cards) if c["key"] == key])
+
+    # -- UI thread
+    def _poll(self):
+        while True:
+            try:
+                cmd = self.q.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                cmd()
+            except Exception:
+                log.exception("notification error")
+        t = time.time()
+        for c in list(self.cards):
+            if c["deadline"]:
+                left = int(c["deadline"] - t + 0.99)
+                if left <= 0:
+                    self._close(c, ID_TIMEOUT)
+                elif c["count"] is not None:
+                    c["count"].config(text=c["count_fmt"].format(sec=left))
+        self.root.after(250, self._poll)
+
+    def _create(self, text, buttons, timeout_s, key, done):
+        import ctypes
+        tk = self.tk
+        w = tk.Toplevel(self.root)
+        w.overrideredirect(True)
+        w.attributes("-topmost", True)
+        w.configure(bg="#0f6e56")
+        body = tk.Frame(w, bg="white", padx=14, pady=10)
+        body.pack(padx=2, pady=2, fill="both")
+        head = tk.Frame(body, bg="white")
+        head.pack(fill="x")
+        tk.Label(head, text=APP_TITLE, bg="white", fg="#0f6e56", font=("Segoe UI", 10, "bold")).pack(side="left")
+        card = {"win": w, "key": key, "done": done, "deadline": time.time() + timeout_s if timeout_s else None,
+                "count": None, "count_fmt": ""}
+        tk.Button(head, text="✕", bd=0, bg="white", fg="#57606a", activebackground="#eee",
+                  command=lambda: self._close(card, ID_CLOSE)).pack(side="right")
+        tk.Label(body, text=text, bg="white", fg="#1f2328", font=("Segoe UI", 10), justify="left",
+                 wraplength="3.8i").pack(anchor="w", pady=(6, 4))
+        if timeout_s:
+            card["count"] = tk.Label(body, text="", bg="white", fg="#57606a", font=("Segoe UI", 9))
+            card["count_fmt"] = buttons[-1][2] if len(buttons[-1]) > 2 else "(tự đóng sau {sec} giây)"
+            card["count"].pack(anchor="w")
+        row = tk.Frame(body, bg="white")
+        row.pack(anchor="e", pady=(6, 0))
+        for i, b in enumerate(buttons):
+            label, code = b[0], b[1]
+            primary = i == 0
+            tk.Button(row, text=label, padx=12, pady=3, relief="flat", cursor="hand2",
+                      bg="#0f6e56" if primary else "#e8eaed", fg="white" if primary else "#1f2328",
+                      activebackground="#0b5a46" if primary else "#d0d4d9",
+                      font=("Segoe UI", 10, "bold" if primary else "normal"),
+                      command=lambda c=code: self._close(card, c)).pack(side="left", padx=(6, 0))
+        w.update_idletasks()
+        try:  # never steal the keyboard focus, no taskbar button
+            u32 = ctypes.windll.user32
+            hwnd = u32.GetParent(w.winfo_id()) or w.winfo_id()
+            u32.SetWindowLongW(hwnd, -20, u32.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x00000080)
+        except Exception:
+            pass
+        self.cards.append(card)
+        self._layout()
+
+    def _layout(self):
+        import ctypes, ctypes.wintypes as wt
+        r = wt.RECT()
+        if not ctypes.windll.user32.SystemParametersInfoW(0x30, 0, ctypes.byref(r), 0):  # work area
+            r.right, r.bottom = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        y = r.bottom - 12
+        for c in reversed(self.cards):
+            w = c["win"]
+            w.update_idletasks()
+            y -= w.winfo_reqheight()
+            w.geometry(f"+{r.right - w.winfo_reqwidth() - 12}+{y}")
+            y -= 8
+
+    def _close(self, card, code):
+        if card not in self.cards:
+            return
+        self.cards.remove(card)
+        try:
+            card["win"].destroy()
+        except Exception:
+            pass
+        self._layout()
+        try:
+            card["done"](code)
+        except Exception:
+            log.exception("notification callback failed")
+
+
+_notifier = None
+_notifier_lock = threading.Lock()
+
+
+def _get_notifier():
+    global _notifier
+    with _notifier_lock:
+        if _notifier is None:
+            _notifier = Notifier()
+            _notifier.start()
+            _notifier.ready.wait(10)
+    return _notifier if _notifier.ok else None
+
+
+def _message_box(text, flags, timeout_ms=None, key=None, labels=None):
+    """Show a card (or a MessageBox if tkinter is unavailable); blocks until answered.
+    Returns ID_YES / ID_NO / ID_OK / ID_CLOSE / ID_TIMEOUT."""
+    yesno = flags & 0x0F == 0x04
+    n = _get_notifier()
+    if n is not None:
+        if yesno:
+            yes, no = labels or ("Có", "Không")
+            buttons = [(yes, ID_YES), (no, ID_NO)]
+        else:
+            buttons = [((labels or ("Đã hiểu",))[0], ID_OK)]
+        return n.ask(text, buttons, timeout_ms / 1000 if timeout_ms else None, key)
     import ctypes
     u32 = ctypes.windll.user32
     if timeout_ms:
-        return u32.MessageBoxTimeoutW(None, text, "Teams Meeting Recorder", flags, 0, int(timeout_ms))
-    return u32.MessageBoxW(None, text, "Teams Meeting Recorder", flags)
+        return u32.MessageBoxTimeoutW(None, text, APP_TITLE, flags, 0, int(timeout_ms))
+    return u32.MessageBoxW(None, text, APP_TITLE, flags)
 
 
-def popup(text, flags, on_yes=None, defer=True, on_no=None, default_yes=False, timeout_ms=None):
+def close_popup(key):
+    """Close an open card from the code (no answer = ID_TIMEOUT)."""
+    if _notifier is not None and _notifier.ok:
+        _notifier.close(key)
+
+
+def popup(text, flags, on_yes=None, defer=True, on_no=None, default_yes=False, timeout_ms=None,
+          key=None, labels=None):
     """Non-blocking popup (own thread; the caller never waits for a click).
     defer=True: held back while a meeting is open (recording or grace period), so a recap of
     the previous meeting never pops up on a screen being shared in the next one.
@@ -1734,7 +1910,7 @@ def popup(text, flags, on_yes=None, defer=True, on_no=None, default_yes=False, t
         if flags & 0x0F == 0x04 and not default_yes:  # MB_YESNO
             f |= MB_DEFBUTTON2
         try:
-            r = _message_box(text, f, timeout_ms) if timeout_ms else _message_box(text, f)
+            r = _message_box(text, f, timeout_ms, key=key, labels=labels)
             if r == 6 and on_yes:  # IDYES
                 on_yes()
             elif r == 7 and on_no:  # IDNO (a timeout, 32000, is neither)
