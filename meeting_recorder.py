@@ -89,7 +89,7 @@ MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
 
 SPEAKER_LABEL = {"speaker": "Người khác", "mic": "Tôi"}
-TERMINAL_STATUS = ("done", "partial", "discarded")
+TERMINAL_STATUS = ("done", "partial", "discarded", "no_speech")
 CREATE_NO_WINDOW = 0x08000000
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 if "--download" not in sys.argv:
@@ -1164,6 +1164,15 @@ def finalize_session(sess_dir, force=False):
          len(items), len(failed))
     when_full = (f"{started:%d/%m/%Y}, {started:%H:%M}–{ended:%H:%M} "
                  f"({max(1, round(m['duration'] / 60))} phút)")
+    if not merged and not failed:
+        # nothing was said (ringing, notification sounds, an empty call): no html, no popup;
+        # the data folder keeps the audio/transcript for troubleshooting
+        m.update(status="no_speech", segments=0, failed_chunks=[], audio_sec=round(audio_sec),
+                 silent_tracks=silent, finalized=iso(now()))
+        m.pop("html", None)
+        write_json(mp, m)
+        slog(sess_dir, logging.INFO, "no speech recognized -> no recap/html written")
+        return None
     recap = make_recap(transcript, when_full) if merged else None
     warnings = []
     if merged and recap is None:

@@ -304,6 +304,7 @@ setup_tool.py register | unregister | start | stop | restart | status | set KEY 
 | `done` | Thành công | Audio tự xóa sau `audio_keep_days` ngày |
 | `partial` | Có biên bản nhưng một số đoạn lỗi chép lời 3 lần (HTML ghi rõ đoạn nào) | Audio được **giữ lại**; chạy `reprocess.cmd` để thử lại |
 | `recap_failed` | Có transcript nhưng Claude lỗi; HTML chỉ có transcript + cảnh báo | Tự thử lại khi khởi động lại; hoặc `reprocess.cmd` |
+| `no_speech` | Không nhận ra câu nói nào (chuông, âm báo, cuộc gọi trống): **không tạo HTML, không thông báo** | Dữ liệu vẫn giữ trong `data\` để tra lại |
 
 ---
 
