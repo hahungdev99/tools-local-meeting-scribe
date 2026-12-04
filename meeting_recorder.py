@@ -168,6 +168,7 @@ MUTE_POLL_SEC = 0.5        # how often Teams' mic button is read while a meeting
 MUTE_SEARCH_SEC = 10       # how often the button is searched for when not found
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
 START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
+DEFERRED_POPUP_SEC = 600  # "recap ready" / failure cards close themselves after 10 min
 BLOCK_MAX_SEC = 4 * 3600   # "don't start a meeting until Teams hangs up" never lasts longer than this
 BROKEN_POPUP_SEC = 60      # devices lost mid-meeting this long -> tell the user
 WRONG_DEVICE_POLLS = 10    # ~30 s of Teams sound while our track hears nothing -> warn
@@ -1704,12 +1705,63 @@ def notify(status, html_path, when):
                 "CAI_DAT.cmd trong thư mục cài và chọn Y ở bước token.\n\nMở file transcript ngay?")
         flags = 0x04 | 0x30  # MB_YESNO | MB_ICONWARNING
     else:
-        text = f"Biên bản cuộc họp {when} đã sẵn sàng.\n\nMở ngay?"
-        if status == "partial":
-            text = f"Biên bản cuộc họp {when} đã sẵn sàng (một vài đoạn bị lỗi chép lời).\n\nMở ngay?"
-        flags = 0x04 | 0x40  # MB_YESNO | MB_ICONINFORMATION
-    labels = ("Mở biên bản", "Để sau") if status in ("done", "partial") else ("Mở transcript", "Để sau")
-    popup(text, flags, on_yes=lambda: os.startfile(html_path), labels=labels)
+        # "recap ready" notices are collected and shown together once no call is going on
+        with _ready_lock:
+            _ready_notes.append((when, html_path, status))
+        _ensure_ready_thread()
+        return
+    popup(text, flags, on_yes=lambda: os.startfile(html_path), labels=("Mở transcript", "Để sau"),
+          timeout_ms=DEFERRED_POPUP_SEC * 1000)
+
+
+_ready_notes, _ready_lock, _ready_thread = [], threading.Lock(), None
+_teams_call = threading.Event()   # set by the watch loop while Teams is in ANY call (recorded or not)
+
+
+def meeting_list_path():
+    return os.path.join(OUT_DIR, "Danh sach cuoc hop.html")
+
+
+def _busy():
+    """A meeting is open or Teams is in a call (also one the user chose not to record)."""
+    return _recording.is_set() or _teams_call.is_set()
+
+
+def _ensure_ready_thread():
+    global _ready_thread
+    with _ready_lock:
+        if _ready_thread is not None and _ready_thread.is_alive():
+            return
+        _ready_thread = threading.Thread(target=_ready_loop, daemon=True, name="ready-notes")
+        _ready_thread.start()
+
+
+def _ready_loop():
+    """Show the collected "recap ready" notices as ONE card when no call is going on: a single
+    recap -> open it; several -> open the meeting list. Auto-closes after DEFERRED_POPUP_SEC."""
+    while not _shutdown.is_set():
+        _shutdown.wait(3)
+        if _busy():
+            continue
+        with _ready_lock:
+            notes, _ready_notes[:] = list(_ready_notes), []
+        if not notes:
+            continue  # stays alive (daemon): no race with a notice added right now
+        if len(notes) == 1:
+            when, html, status = notes[0]
+            extra = " (một vài đoạn bị lỗi chép lời)" if status == "partial" else ""
+            text, target = f"Biên bản cuộc họp {when} đã sẵn sàng{extra}.", html
+        else:
+            lines = "\n".join(f"  • {w}" for w, _h, _s in notes[-6:])
+            text = f"{len(notes)} biên bản cuộc họp đã sẵn sàng:\n{lines}"
+            target = meeting_list_path() if os.path.exists(meeting_list_path()) else OUT_DIR
+        r = _message_box(text, 0x04 | 0x40 | MB_TOPMOST, DEFERRED_POPUP_SEC * 1000,
+                         labels=("Mở biên bản" if len(notes) == 1 else "Mở danh sách", "Để sau"))
+        if r == ID_YES:
+            try:
+                os.startfile(target)
+            except OSError:
+                log.exception("could not open %s", target)
 
 
 MB_TOPMOST, MB_DEFBUTTON2 = 0x40000, 0x100
@@ -1906,15 +1958,16 @@ def popup(text, flags, on_yes=None, defer=True, on_no=None, default_yes=False, t
     Never steals the keyboard focus (no MB_SETFOREGROUND) and Yes/No boxes default to No, so
     a key pressed while typing elsewhere cannot open a recap by accident."""
     def _run():
-        while defer and _recording.is_set() and not _shutdown.is_set():
+        while defer and _busy() and not _shutdown.is_set():
             _shutdown.wait(5)
         if _shutdown.is_set():
             return
         f = flags | MB_TOPMOST
         if flags & 0x0F == 0x04 and not default_yes:  # MB_YESNO
             f |= MB_DEFBUTTON2
+        tmo = timeout_ms or (DEFERRED_POPUP_SEC * 1000 if defer else None)  # never left on screen for good
         try:
-            r = _message_box(text, f, timeout_ms, key=key, labels=labels)
+            r = _message_box(text, f, tmo, key=key, labels=labels)
             if r == 6 and on_yes:  # IDYES
                 on_yes()
             elif r == 7 and on_no:  # IDNO (a timeout, 32000, is neither)
@@ -2672,6 +2725,7 @@ def watch():
             last_token_check = datetime.date.today()
         try:
             active = in_teams_call()
+            (_teams_call.set if active else _teams_call.clear)()
             if sess is not None:
                 try:
                     track_teams_windows(sess)  # diagnostics only: must never end a meeting
