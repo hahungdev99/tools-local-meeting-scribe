@@ -1077,7 +1077,29 @@ def make_recap(transcript_text, when=""):
     if r.returncode != 0 or not out:
         log.warning("recap failed rc=%s err=%s", r.returncode, (r.stderr or "")[-500:])
         return None
-    return re.sub(r"^```[a-zA-Z]*\s*\n|\n```\s*$", "", out)
+    recap = validate_recap(out)
+    if recap is None:
+        log.warning("recap rejected (not in the expected format): %r", out[:300])
+    return recap
+
+
+RECAP_SECTIONS = ("## Mục tiêu cuộc họp", "## Nội dung chính", "## Quyết định đã chốt",
+                  "## Việc cần làm", "## Câu hỏi còn mở", "## Độ tin cậy")
+
+
+def validate_recap(text):
+    """Return the recap Markdown if it really is a recap in the template, else None.
+    Claude can exit 0 with a usage-limit notice, an error or a refusal on stdout; that must
+    become `recap_failed` (retried later), not a "done" recap whose title is an error line."""
+    text = re.sub(r"^```[a-zA-Z]*\s*\n|\n```\s*$", "", (text or "").strip())
+    start = text.find("# Biên bản họp")
+    if start < 0:
+        return None
+    text = text[start:]  # drop any preamble ("Đây là biên bản...")
+    found = sum(1 for h in RECAP_SECTIONS if h in text)
+    if found < 4 or "## Việc cần làm" not in text:
+        return None
+    return text
 
 
 HTML_TMPL = """<!DOCTYPE html>
