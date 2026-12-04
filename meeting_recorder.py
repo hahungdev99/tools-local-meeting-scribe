@@ -146,6 +146,8 @@ MAX_ATTEMPTS = 3           # per chunk transcription and per session finalize
 POLL_SEC = 3
 START_AFTER_POLLS = 2      # ~6s of Teams audio before recording starts / resumes
 STOP_AFTER_POLLS = 10      # ~30s without Teams audio before recording pauses
+RECAP_RETRY_SEC = 3600     # retry failed recaps every hour while idle ...
+RECAP_RETRY_DAYS = 3       # ... for this many days after the meeting
 MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 # ----------------------------------------
@@ -1166,11 +1168,16 @@ def notify(status, html_path, when):
     """Non-blocking Windows popup for the user (the worker must not wait on a click)."""
     if not NOTIFY:
         return
-    if status == "recap_failed":
+    if status == "gave_up":
+        text = (f"Cuộc họp {when}: sau {RECAP_RETRY_DAYS} ngày thử lại vẫn KHÔNG tạo được biên bản "
+                "(Claude lỗi đăng nhập / hết lượt / mất mạng). File hiện chỉ có transcript.\n\n"
+                "Sau khi sửa Claude, chạy scripts\\reprocess.cmd để tạo lại.\n\nMở file transcript ngay?")
+        flags = 0x04 | 0x30
+    elif status == "recap_failed":
         text = (f"Cuộc họp {when}: đã có transcript nhưng CHƯA tạo được biên bản "
                 "(Claude chưa đăng nhập, hết hạn đăng nhập hoặc mất mạng).\n\n"
-                "Cách sửa: mở cmd, chạy  claude  để đăng nhập lại. Chương trình sẽ tự thử lại "
-                "khi khởi động lại máy.\n\nMở file transcript ngay?")
+                f"Chương trình sẽ tự thử lại mỗi giờ trong {RECAP_RETRY_DAYS} ngày. Nếu vẫn lỗi: bấm đúp "
+                "CAI_DAT.cmd trong thư mục cài và chọn Y ở bước token.\n\nMở file transcript ngay?")
         flags = 0x04 | 0x30  # MB_YESNO | MB_ICONWARNING
     else:
         text = f"Biên bản cuộc họp {when} đã sẵn sàng.\n\nMở ngay?"
@@ -1384,7 +1391,9 @@ def finalize_session(sess_dir, force=False):
     write_json(mp, m)
     slog(sess_dir, logging.INFO if status == "done" else logging.WARNING,
          "finalized: status=%s, %d segs, html=%s", status, len(merged), html_path)
-    if not force:  # background meetings only; manual reprocess prints the result itself
+    # background meetings only (manual reprocess prints the result itself); a recap that keeps
+    # failing is retried hourly, so only its FIRST failure pops up (then once more on giving up)
+    if not force and not (status == "recap_failed" and m["finalize_attempts"] > 1):
         notify(status, html_path, when)
     if AUDIO_KEEP_DAYS == 0:
         delete_audio(sess_dir, transcribed_only=True)
@@ -1396,15 +1405,48 @@ def all_sessions():
                   glob.glob(os.path.join(DATA_DIR, "*", "*", "*", "*", "session.json")))
 
 
+def _recap_retry_allowed(sess_dir, m):
+    """recap_failed (Claude offline / usage limit / login) is retried for RECAP_RETRY_DAYS;
+    anything else (crash during finalize) only MAX_ATTEMPTS times."""
+    if m.get("gave_up"):
+        return False
+    if m.get("finalize_attempts", 0) < MAX_ATTEMPTS:
+        return True
+    try:
+        age = now() - _last_activity(sess_dir)
+    except (OSError, ValueError):
+        return False
+    return m.get("status") == "recap_failed" and age < datetime.timedelta(days=RECAP_RETRY_DAYS)
+
+
 def pending_sessions():
     """Sessions left unfinished by a crash / reboot / failed recap (bounded retries)."""
     out = []
     for d in all_sessions():
         m = read_json(manifest_path(d), {})
-        if m.get("status") in TERMINAL_STATUS or m.get("finalize_attempts", 0) >= MAX_ATTEMPTS:
+        if m.get("status") in TERMINAL_STATUS or not _recap_retry_allowed(d, m):
             continue
         out.append(d)
     return out
+
+
+def retry_failed_recaps():
+    """Hourly while idle: laptops are usually closed/opened, not rebooted, so retrying only at
+    watcher start could leave a recap missing for days. Gives up (one popup) after
+    RECAP_RETRY_DAYS."""
+    for d in all_sessions():
+        m = read_json(manifest_path(d), {})
+        if m.get("status") not in ("recap_failed", "processing") or m.get("gave_up"):
+            continue
+        if _recap_retry_allowed(d, m):
+            slog(d, logging.INFO, "retrying the recap (attempt %d)", m.get("finalize_attempts", 0) + 1)
+            _jobs.put(("finalize", d, None))
+        elif m.get("status") == "recap_failed":
+            m["gave_up"] = iso(now())
+            write_json(manifest_path(d), m)
+            slog(d, logging.WARNING, "recap still failing after %d days -> giving up", RECAP_RETRY_DAYS)
+            started = datetime.datetime.fromisoformat(m["started"]) if m.get("started") else None
+            notify("gave_up", m.get("html"), f"{started:%d/%m/%Y %H:%M}" if started else m.get("stamp", ""))
 
 
 def _last_activity(sess_dir):
@@ -1611,6 +1653,7 @@ def watch():
         _jobs.put(("finalize", d, None))
     on_cnt = off_cnt = 0
     last_beat = last_clean = loop_errors = 0
+    last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
     while not _shutdown.is_set():
         t = time.time()
@@ -1625,6 +1668,12 @@ def watch():
             except Exception:
                 log.exception("cleanup failed")
             last_clean = t
+        if t - last_retry > RECAP_RETRY_SEC and sess is None and _jobs.unfinished_tasks == 0:
+            try:
+                retry_failed_recaps()
+            except Exception:
+                log.exception("recap retry failed")
+            last_retry = t
         if datetime.date.today() != last_token_check and sess is None:  # once a day
             try:
                 check_token_expiry()
