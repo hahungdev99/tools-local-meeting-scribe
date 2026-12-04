@@ -451,6 +451,7 @@ SHORTCUT_RETRY = "Tao lai bien ban loi.cmd"
 def request_recap_retry():
     """Ask the running recorder to re-create every failed recap of the last 30 days now."""
     flag = os.path.join(base_dir(), "retry_recaps.flag")
+    os.makedirs(os.path.dirname(flag), exist_ok=True)
     with open(flag, "w", encoding="utf-8") as f:
         f.write(datetime.datetime.now().isoformat(timespec="seconds"))
     return flag
