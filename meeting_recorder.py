@@ -1748,16 +1748,39 @@ def to_html(recap_md, title, meta, transcript_text, data_dir, warnings=()):
 
 # ---------------- pipeline ----------------
 
-def _html_path(m, started):
-    """One html per meeting in OUT_DIR\\YYYY\\MM\\DD, chosen once and reused on retries."""
-    if m.get("html"):
-        return m["html"]
+def slugify(text, max_len=50):
+    """ASCII file-name part from a (Vietnamese) title: 'Họp giao ban tuần' -> 'Hop-giao-ban-tuan'."""
+    import unicodedata
+    t = (text or "").replace("đ", "d").replace("Đ", "D")
+    t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode()
+    t = re.sub(r"[^A-Za-z0-9]+", "-", t).strip("-")
+    return t[:max_len].rstrip("-")
+
+
+def recap_title(recap):
+    """Topic from the recap's first line '# Biên bản họp: <topic>'."""
+    mt = re.search(r"^#\s*Biên bản họp\s*[:：-]\s*(.+)$", recap or "", re.M)
+    return mt.group(1).strip() if mt else None
+
+
+def _html_path(m, started, title=None):
+    """One html per meeting in OUT_DIR\\YYYY\\MM\\DD: Recap_<date>_<time>[_<topic>].html.
+    Reused on retries; renamed (old file removed) once a topic becomes known."""
+    slug = slugify(title) if title else ""
+    old = m.get("html")
+    if old and (not slug or slug in os.path.basename(old)):
+        return old
     folder = day_dir(OUT_DIR, started)
     os.makedirs(folder, exist_ok=True)
-    base = f"Recap_{started:%Y-%m-%d_%H%M}"
+    base = f"Recap_{started:%Y-%m-%d_%H%M}" + (f"_{slug}" if slug else "")
     path, n = os.path.join(folder, base + ".html"), 2
-    while os.path.exists(path):
+    while os.path.exists(path) and path != old:
         path = os.path.join(folder, f"{base}_{n}.html"); n += 1
+    if old and old != path and os.path.exists(old):
+        try:
+            os.remove(old)  # the recap was written again under its topic name
+        except OSError:
+            pass
     return path
 
 
@@ -1788,10 +1811,6 @@ def notify(status, html_path, when):
 
 _ready_notes, _ready_lock, _ready_thread = [], threading.Lock(), None
 _teams_call = threading.Event()   # set by the watch loop while Teams is in ANY call (recorded or not)
-
-
-def meeting_list_path():
-    return os.path.join(OUT_DIR, "Danh sach cuoc hop.html")
 
 
 def _busy():
@@ -2191,6 +2210,7 @@ def finalize_session(sess_dir, force=False):
         m.pop("html", None)
         write_json(mp, m)
         slog(sess_dir, logging.WARNING, "no sound captured in %d min -> user warned", audio_sec // 60)
+        write_meeting_list()
         if not force:
             popup(f"Cuộc họp {when} ({round(audio_sec / 60)} phút) KHÔNG thu được âm thanh nào từ loa lẫn mic, "
                   "nên không có biên bản.\n\nCó thể Teams dùng loa/mic khác với mặc định của Windows "
@@ -2204,6 +2224,7 @@ def finalize_session(sess_dir, force=False):
         m.pop("html", None)
         write_json(mp, m)
         slog(sess_dir, logging.INFO, "no speech recognized -> no recap/html written")
+        write_meeting_list()
         return None
     recap = make_recap(transcript, when_full) if merged else None
     warnings = []
@@ -2231,7 +2252,10 @@ def finalize_session(sess_dir, force=False):
     if m.get("interrupted"):
         warnings.append("Chương trình bị dừng đột ngột trong cuộc họp này (tắt máy, lỗi...); "
                         "phần đã ghi được giữ lại, giờ kết thúc là ước lượng.")
-    html_path = _html_path(m, started)
+    title = recap_title(recap)
+    if title:
+        m["title"] = title
+    html_path = _html_path(m, started, title)
     meta = (f"{started:%d/%m/%Y} | {started:%H:%M}–{ended:%H:%M} | thời lượng {fmt_ts(m['duration'])}"
             f" | có âm thanh {fmt_ts(audio_sec)} | {len(merged)} đoạn hội thoại")
     with open(html_path, "w", encoding="utf-8") as f:
@@ -2255,6 +2279,7 @@ def finalize_session(sess_dir, force=False):
         notify(status, html_path, when)
     if AUDIO_KEEP_DAYS == 0:
         delete_audio(sess_dir, transcribed_only=True)
+    write_meeting_list()
     if recap is not None and not force:
         try:
             requeue_failed_recaps("Claude works again")
@@ -2550,6 +2575,115 @@ def ask_consent(sess):
           timeout_ms=CONSENT_TIMEOUT_SEC * 1000, key=consent_key(sess), labels=("Có, ghi âm", "Không ghi"))
 
 
+def log_meeting_event(stamp, status, note=""):
+    """Meetings whose folder is deleted (skipped, too short) still get a line in the list."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(os.path.join(DATA_DIR, "meetings_index.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"stamp": stamp, "status": status, "note": note,
+                                "at": iso(now())}, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    write_meeting_list()
+
+
+STATUS_VI = {
+    "done": ("Có biên bản", "ok"),
+    "partial": ("Có biên bản (một vài đoạn bị lỗi chép lời)", "warn"),
+    "no_speech": ("Không có lời nói – không tạo biên bản", "muted"),
+    "no_audio": ("Không thu được âm thanh – kiểm tra mic/loa", "bad"),
+    "processing": ("Đang tạo biên bản…", "muted"),
+    "recording": ("Đang ghi âm…", "muted"),
+    "paused": ("Đang chờ (vừa rời Teams)…", "muted"),
+    "skipped": ("Đã bỏ qua theo yêu cầu – không ghi", "muted"),
+    "short": ("Cuộc gọi dưới 1 phút – không ghi", "muted"),
+}
+
+
+def _next_retry_text(d, m):
+    if m.get("gave_up"):
+        return f"Đã thử {RECAP_RETRY_DAYS} ngày, không tạo được – bấm đúp \"Tao lai bien ban loi\" trên Desktop"
+    try:
+        last = datetime.datetime.fromisoformat(m.get("finalized") or "")
+        age = now() - _last_activity(d)
+        nxt = last + (datetime.timedelta(hours=24) if age >= datetime.timedelta(days=RECAP_HOURLY_DAYS)
+                      else datetime.timedelta(seconds=RECAP_RETRY_SEC))
+        return f"Chưa tạo được biên bản (Claude lỗi) – sẽ tự thử lại khoảng {nxt:%H:%M %d/%m}"
+    except (ValueError, OSError):
+        return "Chưa tạo được biên bản (Claude lỗi) – sẽ tự thử lại"
+
+
+def meeting_list_path():
+    return os.path.join(OUT_DIR, "Danh sach cuoc hop.html")
+
+
+def write_meeting_list(days=60):
+    """OUT_DIR\\Danh sach cuoc hop.html: every detected meeting of the last `days` days with a
+    plain Vietnamese status, so "no recap appeared" always has a visible reason."""
+    import html as H
+    rows = []
+    cutoff = now() - datetime.timedelta(days=days)
+    for d in all_sessions():
+        m = read_json(manifest_path(d), {})
+        try:
+            started = datetime.datetime.fromisoformat(m["started"])
+        except (KeyError, ValueError):
+            continue
+        if started < cutoff or m.get("status") == "discarded":
+            continue
+        st = m.get("status", "")
+        text, cls = STATUS_VI.get(st, (st, "muted"))
+        if st == "recap_failed":
+            text, cls = _next_retry_text(d, m), "bad"
+        dur = f"{max(1, round(m['duration'] / 60))} phút" if m.get("duration") else ""
+        rows.append((started, m.get("title") or "", dur, text, cls, m.get("html")))
+    try:
+        with open(os.path.join(DATA_DIR, "meetings_index.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                    started = datetime.datetime.strptime(e["stamp"], "%Y-%m-%d_%H%M%S")
+                except (ValueError, KeyError):
+                    continue
+                if started >= cutoff:
+                    text, cls = STATUS_VI.get(e.get("status"), (e.get("status"), "muted"))
+                    rows.append((started, e.get("note", ""), "", text, cls, None))
+    except OSError:
+        pass
+    rows.sort(key=lambda r: r[0], reverse=True)
+    body = []
+    for started, title, dur, text, cls, html_file in rows:
+        link = (f'<a href="{H.escape(pathlib_uri(html_file))}">Mở biên bản</a>'
+                if html_file and os.path.exists(html_file) else "")
+        body.append(f"<tr><td>{started:%d/%m/%Y %H:%M}</td><td>{H.escape(title)}</td><td>{dur}</td>"
+                    f'<td class="{cls}">{H.escape(text)}</td><td>{link}</td></tr>')
+    page = f"""<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8">
+<title>Danh sách cuộc họp</title><style>
+body{{font-family:"Segoe UI",Arial,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px;color:#1f2328}}
+h1{{font-size:22px;color:#0f6e56}} table{{border-collapse:collapse;width:100%}}
+th,td{{border-bottom:1px solid #d0d7de;padding:7px 9px;text-align:left;vertical-align:top}}
+th{{background:#e1f5ee}} .ok{{color:#0f6e56}} .warn{{color:#9a6700}} .bad{{color:#cf222e;font-weight:600}}
+.muted{{color:#57606a}} .meta{{color:#57606a;font-size:13px}}</style></head><body>
+<h1>Danh sách cuộc họp ({days} ngày gần nhất)</h1>
+<p class="meta">Cập nhật lúc {now():%H:%M %d/%m/%Y}. Cuộc họp mới nhất ở trên cùng.</p>
+<table><tr><th>Thời gian</th><th>Chủ đề</th><th>Thời lượng</th><th>Trạng thái</th><th></th></tr>
+{"".join(body) or '<tr><td colspan="5" class="muted">Chưa có cuộc họp nào.</td></tr>'}
+</table></body></html>"""
+    try:
+        os.makedirs(OUT_DIR, exist_ok=True)
+        tmp = meeting_list_path() + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(page)
+        os.replace(tmp, meeting_list_path())
+    except OSError as e:
+        log.warning("could not write the meeting list: %s", e)
+
+
+def pathlib_uri(p):
+    import pathlib
+    return pathlib.Path(p).as_uri()
+
+
 def skip_session(sess, quiet=False):
     """User asked not to record this meeting: stop and delete everything recorded so far."""
     close_popup(consent_key(sess))
@@ -2560,6 +2694,7 @@ def skip_session(sess, quiet=False):
         _recording.clear()
         sess.discard()
     log.info("meeting %s skipped by the user: recording stopped and deleted", sess.stamp)
+    log_meeting_event(sess.stamp, "skipped")
     if not quiet:
         popup(SKIPPED_TEXT, 0x40, defer=False)
 
@@ -2758,6 +2893,7 @@ def end_session(sess):
         _jobs.put(("finalize", sess.dir, None))
     else:
         log.info("call too short (%.0fs), discarded %s", rec, sess.stamp)
+        log_meeting_event(sess.stamp, "short")
         sess.discard()
         free_model_if_idle()
 
@@ -2775,6 +2911,10 @@ def watch():
     if not (os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or _user_env("CLAUDE_CODE_OAUTH_TOKEN")):
         log.warning("CLAUDE_CODE_OAUTH_TOKEN not set: the normal Claude login expires after a few days, "
                     "then recaps fail. Run CAI_DAT.cmd (token step) or: claude setup-token + setx.")
+    try:
+        write_meeting_list()
+    except Exception:
+        log.exception("meeting list failed")
     sess = None
     for d in pending_sessions():
         m = read_json(manifest_path(d), {})

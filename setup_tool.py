@@ -476,8 +476,16 @@ def shortcuts(create=True):
                 os.remove(p); print(f"removed {p}")
         return
     os.makedirs(out_dir(), exist_ok=True)
+    # the shortcut opens the meeting list (status of every meeting, links to the recaps),
+    # kept up to date by the recorder; a placeholder until the first meeting
+    page = os.path.join(out_dir(), "Danh sach cuoc hop.html")
+    if not os.path.exists(page):
+        with open(page, "w", encoding="utf-8") as f:
+            f.write('<!DOCTYPE html><html lang="vi"><head><meta charset="utf-8"><title>Danh sách cuộc họp'
+                    '</title></head><body style="font-family:Segoe UI,Arial;margin:32px"><h2>Danh sách cuộc họp'
+                    '</h2><p>Chưa có cuộc họp nào. Trang này tự cập nhật sau mỗi cuộc họp.</p></body></html>')
     with open(folder_lnk, "w", encoding="utf-8") as f:
-        f.write("[InternetShortcut]\nURL=" + pathlib.Path(out_dir()).as_uri() + "\n"
+        f.write("[InternetShortcut]\nURL=" + pathlib.Path(page).as_uri() + "\n"
                 "IconFile=%SystemRoot%\\System32\\imageres.dll\nIconIndex=3\n")
     with open(status_lnk, "w", encoding="ascii", errors="replace", newline="\r\n") as f:
         f.write("@echo off\ntitle Kiem tra ghi am cuoc hop\n"
