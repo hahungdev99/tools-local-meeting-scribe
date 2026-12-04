@@ -160,8 +160,9 @@ STORE_RATE = 16000          # WAV chunks are saved as 16 kHz mono
 DISK_WARN_GB = 2.0         # free space below this while recording -> clean old audio + warn
 DISK_STOP_GB = 0.5         # below this a meeting is stopped (kept) / not started
 SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
-ECHO_WINDOW_SEC = 3.0      # mic text repeating speaker text within +-3 s = echo of the speakers
-ECHO_MIN_COVER = 0.6       # share of the mic segment's text found in the speaker text
+ECHO_WINDOW_SEC = 1.0      # echo = the mic repeats the speaker words at practically the same time
+ECHO_MIN_RUN = 4           # ... with at least 4 consecutive identical words (or the whole short line)
+ECHO_MIN_WORDS = 0.7       # ... and >= 70% of the mic words found in order in the speaker words
 MUTE_POLL_SEC = 0.5        # how often Teams' mic button is read while a meeting is open
 MUTE_SEARCH_SEC = 10       # how often the button is searched for when not found
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
@@ -1373,41 +1374,50 @@ def transcribe_chunk(sess_dir, wav):
         return None
 
 
-def _norm_text(t):
-    return " ".join(re.sub(r"[^\w\s]", " ", t.lower()).split())
+def _words(t):
+    return re.sub(r"[^\w\s]", " ", t.lower()).split()
 
 
-def _covered(a, b):
-    """Share of text a found (in order) inside text b."""
+def _is_echo(mic_words, spk_words):
+    """True if the mic words are a copy of the speaker words (what the laptop played back).
+    Word level, so unrelated sentences sharing common Vietnamese syllables never match:
+    - long line (>= ECHO_MIN_RUN words): a run of >= ECHO_MIN_RUN consecutive identical words
+      AND >= ECHO_MIN_WORDS of the mic words found in order in the speaker words;
+    - short line: the whole line appears word for word in the speaker words."""
     import difflib
-    if not a:
-        return 0.0
-    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
-    return sum(blk.size for blk in sm.get_matching_blocks()) / len(a)
+    if not mic_words or not spk_words:
+        return False
+    sm = difflib.SequenceMatcher(None, mic_words, spk_words, autojunk=False)
+    blocks = sm.get_matching_blocks()
+    if len(mic_words) < ECHO_MIN_RUN:
+        return any(blk.size == len(mic_words) for blk in blocks)
+    longest = max((blk.size for blk in blocks), default=0)
+    share = sum(blk.size for blk in blocks) / len(mic_words)
+    return longest >= ECHO_MIN_RUN and share >= ECHO_MIN_WORDS
 
 
 def drop_echo(sess_dir, segs, window=ECHO_WINDOW_SEC):
     """Laptop speakers without a headset: the raw mic also picks up the remote voices, so the
     same sentence shows up as "Người khác" AND "Tôi" (Claude then gives other people's tasks to
-    the user). A mic segment is dropped when its text is mostly contained in what the speaker
-    track said around the same time."""
+    the user). A mic segment is dropped only when it is a word-for-word copy of what the speaker
+    track said at practically the same moment (echo arrives within milliseconds)."""
     other, me = SPEAKER_LABEL["speaker"], SPEAKER_LABEL["mic"]
     spk = sorted((sg for sg in segs if sg[2] == other), key=lambda sg: sg[0])
     if not spk:
         return segs
-    kept, dropped = [], 0
+    kept, dropped = [], []
     for sg in segs:
         if sg[2] != me:
             kept.append(sg); continue
-        a = _norm_text(sg[3])
-        near = " ".join(_norm_text(x[3]) for x in spk
-                        if x[0] <= sg[1] + window and x[1] >= sg[0] - window)
-        short = len(a.split()) < 3
-        if near and a and (_covered(a, near) >= (0.9 if short else ECHO_MIN_COVER)):
-            dropped += 1; continue
+        near = [x for x in spk if x[0] <= sg[1] + window and x[1] >= sg[0] - window]
+        aligned = any(abs(x[0] - sg[0]) <= window or (x[0] <= sg[0] <= x[1]) for x in near)
+        spk_words = [w for x in near for w in _words(x[3])]
+        if aligned and _is_echo(_words(sg[3]), spk_words):
+            dropped.append(sg); continue
         kept.append(sg)
     if dropped:
-        slog(sess_dir, logging.INFO, "%d mic segment(s) dropped as speaker echo (no headset?)", dropped)
+        slog(sess_dir, logging.INFO, "%d mic segment(s) dropped as speaker echo (no headset?): %s",
+             len(dropped), " | ".join(f"[{fmt_ts(x[0])}] {x[3][:60]}" for x in dropped[:20]))
     return kept
 
 
