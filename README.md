@@ -36,6 +36,8 @@ Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được gi
 | Ghi âm 2 luồng, cắt theo phút | **Loa** (= "Người khác") và **mic** (= "Tôi") được ghi thành các file WAV dài `chunk_min` phút (**hiện để 2 phút để test**, dùng thật nên 10–20). File được xoay vòng giữa hai lần đọc buffer nên **không mất âm thanh giữa 2 file** |
 | Chép lời song song với ghi âm | Một bên ghi, một bên chép: xong file nào, luồng nền đưa file đó vào `faster-whisper large-v3` (GPU hoặc CPU) trong khi vẫn ghi tiếp |
 | Chịu được rớt mạng | Teams mất âm thanh 30 giây → **tạm dừng ghi** (không ghi mic khi bạn đã rời họp). Vào lại trong **5 phút** → ghi tiếp vào **cùng cuộc họp** |
+| Chịu được cắm/rút tai nghe | Mỗi 3 giây kiểm tra: luồng ghi bị lỗi (thiết bị bị rút) hoặc Windows đổi loa/mic mặc định (cắm tai nghe, Bluetooth) → **tự mở lại thiết bị mới**, ghi tiếp vào cùng cuộc họp, chỉ mất vài giây. Thiết bị chưa sẵn sàng thì tự thử lại mỗi 3 giây |
+| Biên bản minh bạch | HTML ghi rõ **mọi khoảng không ghi âm được** (giờ, độ dài, lý do), "thời lượng họp" và "thời gian có âm thanh", và cảnh báo khi luồng loa hoặc mic im lặng cả cuộc họp |
 | Claude chỉ tóm tắt khi họp **thật sự** xong | Chỉ khi hết 5 phút chờ mà không vào lại, và mọi đoạn đã chép lời xong. Xem [Khi nào Claude được tóm tắt](#khi-nào-claude-được-tóm-tắt) |
 | Chịu lỗi | Một đoạn lỗi Whisper chỉ mất đoạn đó (tự thử lại tối đa 3 lần). Script chết giữa cuộc họp → tự bật lại trong ~10 giây và **nhận lại** cuộc họp đang dở. Tắt máy/khởi động lại → lần chạy sau tự xử lý nốt |
 | **Một file HTML** cho người đọc | `Documents\MeetingNotes\YYYY\MM\DD\Recap_*.html`: biên bản, transcript gốc (thu gọn), link tới thư mục dữ liệu. Claude lỗi thì HTML vẫn có transcript kèm cảnh báo |
@@ -342,7 +344,8 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 | HTML có cảnh báo "đoạn bị lỗi chép lời" | Whisper lỗi trên đoạn đó | Xem `chunk_XXX_*.err` (có traceback), sửa rồi `reprocess.cmd` |
 | Một cuộc họp ra 2 file HTML | Teams mất âm thanh lâu hơn `end_grace_min` | Tăng `end_grace_min` |
 | Hai cuộc họp liền nhau thành 1 file HTML | Cách nhau dưới `end_grace_min` | Giảm `end_grace_min` |
-| Phần "Người khác" trống | Teams phát ra thiết bị khác loa mặc định của Windows | Đặt tai nghe làm thiết bị mặc định **trước** khi họp; trong Teams chọn thiết bị "Default" |
+| Phần "Người khác" trống (HTML cảnh báo "Không thu được âm thanh từ loa") | Teams phát ra thiết bị khác loa mặc định của Windows | Trong Teams > Cài đặt > Thiết bị chọn loa/mic **"Default"**, để Teams luôn dùng đúng thiết bị mà chương trình đang ghi |
+| HTML có cảnh báo "Có khoảng KHÔNG ghi âm được" | Thiết bị bị rút/lỗi, đổi thiết bị, Teams rớt mạng, hoặc chương trình khởi động lại | Xem giờ và lý do trong cảnh báo. Đổi thiết bị thường chỉ mất vài giây; khoảng dài nghĩa là thiết bị không mở lại được (xem `session.log`) |
 | Transcript bị lặp nội dung | Dùng loa ngoài nên mic thu lại tiếng loa | Dùng tai nghe |
 | Câu kiểu "hãy đăng ký kênh..." | Whisper bịa câu khi gặp im lặng/nhiễu | Script đã lọc các câu quen thuộc; luôn đọc lại biên bản |
 
@@ -362,7 +365,7 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 - Chỉ nhận diện **app Teams desktop**. Teams web, Zoom, Google Meet chưa được hỗ trợ.
 - "Tôi" / "Người khác" chỉ tách theo nguồn (mic hay loa), **không tách được từng người** trong nhóm "Người khác".
 - Ở ranh giới giữa 2 file, một từ đang nói dở có thể bị Whisper nghe sai (âm thanh không mất, chỉ bị cắt đôi).
-- Mỗi phần ghi dùng **loa/mic mặc định của Windows tại thời điểm bắt đầu (hoặc ghi tiếp)**. Cắm/rút tai nghe giữa chừng có thể mất một luồng cho tới lần tạm dừng sau.
+- Chương trình ghi **loa/mic mặc định của Windows**. Khi thiết bị mặc định đổi (cắm/rút tai nghe, Bluetooth) nó tự chuyển theo trong vòng ~3 giây; vài giây đó không có âm thanh và được ghi chú trong biên bản. Nếu Teams được đặt dùng một thiết bị cố định khác với mặc định của Windows, phần "Người khác"/"Tôi" có thể trống: chọn "Default" trong Teams.
 - Máy ngủ giữa cuộc họp thì mất phần ghi trong lúc ngủ.
 - Biên bản ra sau khi rời họp khoảng `end_grace_min` phút + 30 giây + thời gian Claude viết.
 - Chép lời chạy trong lúc họp: trên GPU gần như không ảnh hưởng; trên CPU Whisper dùng một nửa số nhân để chừa chỗ cho Teams.
