@@ -153,6 +153,9 @@ MAX_MEETING_SEC = 4 * 3600  # a meeting is cut (and a new one started) after 4 h
 SILENCE_END_SEC = 15 * 60    # both tracks completely silent this long -> the meeting is ended
 SOUND_PEAK = 1000            # int16 sample peak counted as real sound (noise floor is far below)
 SLEEP_DETECT_SEC = 60      # a poll arriving this late means the computer slept / hibernated
+START_FAIL_POPUP = 5       # failed starts (~15 s in a call) before telling the user
+BROKEN_POPUP_SEC = 60      # devices lost mid-meeting this long -> tell the user
+NO_AUDIO_MIN_SEC = 600     # a meeting this long with no sound at all is a capture problem
 SKIP_FLAG_MAX_AGE = 300    # a skip request made before a meeting applies to one starting within 5 min
 MAX_LOOP_ERRORS = 10       # consecutive watch-loop errors (~30 s) before an open meeting is ended
 MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
@@ -160,7 +163,7 @@ MIN_MEETING_SEC = 60       # ignore very short calls/tests (except --test)
 
 SPEAKER_LABEL = {"speaker": "Người khác", "mic": "Tôi"}
 WEEKDAY_VI = ("Thứ Hai", "Thứ Ba", "Thứ Tư", "Thứ Năm", "Thứ Sáu", "Thứ Bảy", "Chủ Nhật")
-TERMINAL_STATUS = ("done", "partial", "discarded", "no_speech")
+TERMINAL_STATUS = ("done", "partial", "discarded", "no_speech", "no_audio")
 CREATE_NO_WINDOW = 0x08000000
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 if "--download" not in sys.argv:
@@ -603,6 +606,19 @@ def default_device_ids():
         return None
 
 
+MIC_HELP = ("Kiểm tra: Windows Settings > Privacy & security > Microphone > bật \"Microphone access\" "
+            "và \"Let desktop apps access your microphone\"; mic không bị tắt / rút ra.")
+WARN_TEXT = {
+    "no_mic": "Đang họp nhưng KHÔNG mở được mic: lời của bạn (\"Tôi\") sẽ không có trong biên bản.\n\n" + MIC_HELP,
+    "no_speaker": "Đang họp nhưng KHÔNG ghi được âm thanh từ loa/tai nghe: lời người khác sẽ không có trong "
+                  "biên bản.\n\nThử rút/cắm lại tai nghe hoặc chọn lại loa trong Windows.",
+    "broken": "Thiết bị âm thanh bị mất từ hơn 1 phút và chưa mở lại được: cuộc họp đang KHÔNG được ghi.\n\n"
+              "Thử cắm lại tai nghe / chọn lại loa và mic trong Windows. " + MIC_HELP,
+    "cannot_start": "Đang họp Teams nhưng KHÔNG ghi âm được (không mở được mic lẫn loa).\n\n" + MIC_HELP +
+                    "\n\nNếu máy có Kaspersky: nhờ IT thêm ngoại lệ cho thư mục cài MeetingScribe.",
+}
+
+
 GAP_REASON = {"device_error": "thiết bị âm thanh bị lỗi hoặc bị rút ra",
               "device_changed": "đổi thiết bị âm thanh (cắm/rút tai nghe, Bluetooth...)",
               "teams_dropped": "Teams mất âm thanh (rớt mạng, rời phòng rồi vào lại)",
@@ -626,6 +642,7 @@ class Session:
         self.pa, self.tracks, self.keeper, self.part_started = None, [], None, None
         self.device_ids = None
         self._gap_from, self._gap_reason = None, None
+        self._warned, self.broken_since = set(), None
         if existing_dir:
             self._adopt(existing_dir)
             return
@@ -708,6 +725,11 @@ class Session:
             raise
         self.pa, self.tracks, self.keeper = pa, tracks, keeper
         self.part_started = now()
+        kinds = {t.kind for t in tracks}
+        if "mic" not in kinds:
+            self.warn_user("no_mic", in_dev["name"])
+        if "speaker" not in kinds:
+            self.warn_user("no_speaker", out_dev["name"])
         self.device_ids = default_device_ids()
         slog(self.dir, logging.INFO, "recording part from chunk %03d: out=%s | mic=%s | chunk=%ss",
              start_idx, out_dev["name"], in_dev["name"], CHUNK_SEC)
@@ -772,6 +794,15 @@ class Session:
             self.recorded = recorded  # the aborted part recorded nothing
             raise
         self._gap_from, self._gap_reason = None, None
+        self.broken_since = None
+
+    def warn_user(self, key, detail=""):
+        """Popup right away (even mid-meeting: the user can still fix it), once per meeting."""
+        if key in self._warned:
+            return
+        self._warned.add(key)
+        slog(self.dir, logging.WARNING, "user warned: %s %s", key, detail)
+        popup(WARN_TEXT[key], 0x30, defer=False)
 
     def last_sound(self):
         """time.time() of the last real sound on any track of the current part (None if no part)."""
@@ -1377,6 +1408,8 @@ def finalize_session(sess_dir, force=False):
         gap_lines.append(f"{len(m['parts']) - 1} lần gián đoạn (Teams mất âm thanh)")
     silent = [k for k in ("speaker", "mic")
               if peaks[k] and all(p is not None for p in peaks[k]) and max(peaks[k]) < SILENT_PEAK]
+    kinds_seen = {parse_chunk(w)[1] for w in items}
+    missing = [k for k in ("speaker", "mic") if k not in kinds_seen]  # track never opened
     lines = [f"# Transcript cuộc họp {when}", "",
              f"- Bắt đầu: {started:%H:%M} | Kết thúc: {ended:%H:%M} | Thời lượng: {fmt_ts(m['duration'])}"
              f" | Có âm thanh: {fmt_ts(audio_sec)}",
@@ -1401,6 +1434,20 @@ def finalize_session(sess_dir, force=False):
          len(items), len(failed))
     when_full = (f"{WEEKDAY_VI[started.weekday()]}, {started:%d/%m/%Y}, {started:%H:%M}–{ended:%H:%M} "
                  f"({max(1, round(m['duration'] / 60))} phút)")
+    if not merged and not failed and audio_sec >= NO_AUDIO_MIN_SEC and \
+            all(k in silent or k in missing for k in ("speaker", "mic")):
+        # a long meeting where NO sound reached any track: the capture failed (wrong device,
+        # mic privacy, ...). Unlike no_speech this must not stay silent.
+        m.update(status="no_audio", segments=0, failed_chunks=[], audio_sec=round(audio_sec),
+                 silent_tracks=silent, missing_tracks=missing, finalized=iso(now()))
+        m.pop("html", None)
+        write_json(mp, m)
+        slog(sess_dir, logging.WARNING, "no sound captured in %d min -> user warned", audio_sec // 60)
+        if not force:
+            popup(f"Cuộc họp {when} ({round(audio_sec / 60)} phút) KHÔNG thu được âm thanh nào từ loa lẫn mic, "
+                  "nên không có biên bản.\n\nCó thể Teams dùng loa/mic khác với mặc định của Windows "
+                  "(tai nghe Bluetooth...). " + MIC_HELP, 0x30)
+        return None
     if not merged and not failed:
         # nothing was said (ringing, notification sounds, an empty call): no html, no popup;
         # the data folder keeps the audio/transcript for troubleshooting
@@ -1426,6 +1473,10 @@ def finalize_session(sess_dir, force=False):
         warnings.append("Không thu được âm thanh từ loa (phần \"Người khác\" trống). Teams có thể đang phát ra "
                         "thiết bị khác với loa/tai nghe mặc định của Windows: trong Teams > Cài đặt > Thiết bị, "
                         "chọn loa \"Default\" (Mặc định).")
+    if "speaker" in missing:
+        warnings.append("Không mở được âm thanh từ loa/tai nghe trong cuộc họp này: biên bản chỉ có lời của bạn (\"Tôi\").")
+    if "mic" in missing:
+        warnings.append("Không mở được mic trong cuộc họp này: biên bản chỉ có lời người khác. " + MIC_HELP)
     if "mic" in silent:
         warnings.append("Mic không thu được tiếng (phần \"Tôi\" trống): mic có thể bị tắt trong Windows hoặc "
                         "Teams dùng mic khác mic mặc định của Windows.")
@@ -1728,7 +1779,8 @@ def watch():
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
     last_poll = time.time()
-    silence_block = skip_block = False
+    silence_block = skip_block = start_warned = False
+    start_fails = 0
     last_active = now()
     while not _shutdown.is_set():
         t = time.time()
@@ -1802,8 +1854,19 @@ def watch():
                 on_cnt = 0
             elif sess is None:                                   # idle
                 on_cnt = on_cnt + 1 if active else 0
+                if not active:
+                    start_fails, start_warned = 0, False
                 if on_cnt >= START_AFTER_POLLS:
-                    sess = Session(on_chunk=enqueue_chunk)
+                    try:
+                        sess = Session(on_chunk=enqueue_chunk)
+                    except Exception as e:
+                        start_fails += 1
+                        if start_fails == 1 or start_fails % 20 == 0:
+                            log.warning("in a Teams call but recording cannot start (%d tries): %s", start_fails, e)
+                        if start_fails >= START_FAIL_POPUP and not start_warned:
+                            start_warned = True
+                            popup(WARN_TEXT["cannot_start"], 0x30, defer=False)
+                        sess = None  # retried next poll
                     _recording.set()
                     sess.start(); on_cnt = off_cnt = 0
                     slog(sess.dir, logging.INFO, "meeting detected -> recording")
@@ -1831,6 +1894,9 @@ def watch():
                     end_session(sess)
                     sess, on_cnt, off_cnt, silence_block = None, 0, 0, True
                 elif sess.pa is None:                          # devices lost earlier: retry
+                    sess.broken_since = sess.broken_since or time.time()
+                    if time.time() - sess.broken_since > BROKEN_POPUP_SEC:
+                        sess.warn_user("broken")
                     _try_device(sess, sess.retry_open, "audio devices back -> recording continues")
                 elif sess.tracks_dead():
                     slog(sess.dir, logging.WARNING, "audio track stopped (device error) -> reopening devices")
