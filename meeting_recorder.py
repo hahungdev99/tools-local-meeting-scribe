@@ -1006,6 +1006,25 @@ def transcribe_chunk(sess_dir, wav):
         return None
 
 
+def drop_outside_meeting(sess_dir, segs, started, ended, gaps):
+    """Drop speech recorded while Teams was NOT in the call: the ~30 s after leaving (audio
+    keeps recording until the absence is confirmed), after the meeting end and inside gaps.
+    Typically private talk right after hanging up; it must not reach the recap / Claude."""
+    spans = []
+    for g in gaps or []:
+        try:
+            spans.append(((datetime.datetime.fromisoformat(g["from"]) - started).total_seconds(),
+                          (datetime.datetime.fromisoformat(g["to"]) - started).total_seconds()))
+        except (KeyError, ValueError):
+            pass
+    end = (ended - started).total_seconds()
+    kept = [sg for sg in segs
+            if sg[0] < end and not any(a <= sg[0] < b for a, b in spans)]
+    if len(kept) != len(segs):
+        slog(sess_dir, logging.INFO, "%d segment(s) spoken after leaving Teams dropped", len(segs) - len(kept))
+    return kept
+
+
 def merge_segments(segs, gap=4.0, max_sec=60.0, max_chars=700):
     """Sort by time and merge consecutive lines of the same speaker (gap < `gap` s),
     but start a new paragraph (with its own timestamp) after ~max_sec / max_chars so
@@ -1338,6 +1357,7 @@ def finalize_session(sess_dir, force=False):
                 langs[r["language"]] = langs.get(r["language"], 0) + 1
             audio[kind] += float(r.get("duration") or 0)
             peaks[kind].append(r.get("peak"))
+    segs = drop_outside_meeting(sess_dir, segs, started, ended, m.get("gaps"))
     merged = merge_segments(segs)
     free_model_if_idle()
     audio_sec = max(audio.values())
@@ -1694,6 +1714,7 @@ def watch():
     last_token_check = None
     last_poll = time.time()
     silence_block = False
+    last_active = now()
     while not _shutdown.is_set():
         t = time.time()
         if t - last_poll > SLEEP_DETECT_SEC and sess is not None and sess.paused_at is None:
@@ -1758,8 +1779,12 @@ def watch():
                     slog(sess.dir, logging.INFO, "meeting detected -> recording")
             elif sess.paused_at is None:                       # recording (or broken)
                 off_cnt = 0 if active else off_cnt + 1
+                if active:
+                    last_active = now()
                 if off_cnt >= STOP_AFTER_POLLS:
-                    sess.pause(); on_cnt = 0
+                    # audio after the last poll with Teams in the call is not part of the meeting
+                    at = max(last_active, sess.part_started) if sess.part_started else last_active
+                    sess.pause(at=min(at, now())); on_cnt = 0
                     slog(sess.dir, logging.INFO,
                          "Teams audio released -> recording paused, meeting kept open %ds for a rejoin",
                          END_GRACE_SEC)
