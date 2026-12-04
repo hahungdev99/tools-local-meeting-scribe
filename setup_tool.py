@@ -565,6 +565,86 @@ def set_token(token):
     return 0
 
 
+# ---------------- update ----------------
+
+REPO_ZIP = "https://codeload.github.com/hahungdev99/tools-local-meeting-scribe/zip/refs/heads/main"
+KEEP_ON_UPDATE = {"settings.ini", "data", "logs", ".venv", ".git", "__pycache__"}
+
+
+def meeting_in_progress():
+    """True if the latest meeting is still being recorded / waiting for a rejoin."""
+    mans = sorted(glob.glob(os.path.join(base_dir(), "data", "*", "*", "*", "*", "session.json")),
+                  key=os.path.getmtime, reverse=True)[:2]
+    for mp in mans:
+        try:
+            with open(mp, encoding="utf-8") as f:
+                if json.load(f).get("status") in ("recording", "paused") and \
+                        time_since(os.path.getmtime(mp)) < 6 * 3600:
+                    return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def time_since(ts):
+    return datetime.datetime.now().timestamp() - ts
+
+
+def update():
+    """Double-click CAP_NHAT.cmd: get the latest version (git pull for a clone, else the
+    GitHub ZIP copied over the install folder keeping settings.ini, data, logs and .venv),
+    install new requirements, restart the recorder."""
+    print("CAP NHAT TRINH GHI BIEN BAN CUOC HOP")
+    if meeting_in_progress():
+        print("Dang co cuoc hop dang ghi. Hay cap nhat SAU khi cuoc hop ket thuc.")
+        return 1
+    if os.path.isdir(os.path.join(ROOT, ".git")) and shutil.which("git"):
+        print("Tai ban moi (git pull)...")
+        rc, out = _run(["git", "-C", ROOT, "pull", "--ff-only"])
+        print(out.strip()[-500:])
+        if rc != 0:
+            print("KHONG cap nhat duoc (git pull loi). Chup man hinh gui nguoi ho tro."); return 1
+    else:
+        import io, urllib.request, zipfile
+        print("Tai ban moi tu GitHub...")
+        try:
+            data = urllib.request.urlopen(REPO_ZIP, timeout=120).read()
+        except Exception as e:
+            print(f"KHONG tai duoc ban moi (mang / proxy?): {e}"); return 1
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            names = z.namelist()
+            top = names[0].split("/")[0] + "/"
+            n = 0
+            for name in names:
+                rel = name[len(top):]
+                if not rel or rel.split("/")[0] in KEEP_ON_UPDATE:
+                    continue
+                dst = os.path.join(ROOT, *rel.split("/"))
+                if name.endswith("/"):
+                    os.makedirs(dst, exist_ok=True); continue
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                with z.open(name) as src, open(dst, "wb") as out:
+                    shutil.copyfileobj(src, out)
+                n += 1
+        print(f"Da cap nhat {n} file.")
+    reqs = ["requirements.txt"] + (["requirements-gpu.txt"] if _cuda_installed() else [])
+    print("Cai thu vien moi (neu co)...")
+    for req in reqs:
+        rc, out = _run([VENV_PY, "-m", "pip", "install", "-q", "--disable-pip-version-check", "-r",
+                        os.path.join(ROOT, req)])
+        if rc != 0:
+            print(out.strip()[-800:]); print("Cai thu vien LOI. Chup man hinh gui nguoi ho tro."); return 1
+    if task_exists() or run_key_value():
+        stop(); start()
+    print("CAP NHAT XONG. Trinh ghi da chay lai voi ban moi.")
+    return 0
+
+
+def _cuda_installed():
+    rc, out = _run([VENV_PY, "-m", "pip", "show", "nvidia-cublas-cu12"])
+    return rc == 0
+
+
 # ---------------- uninstall ----------------
 
 def uninstall(remove_data, remove_model):
@@ -612,6 +692,8 @@ def main(argv):
         set_setting(argv[2], argv[3])
     elif cmd == "shortcuts":
         shortcuts()
+    elif cmd == "update":
+        sys.exit(update())
     elif cmd == "retry-recaps":
         request_recap_retry()
         print("Da yeu cau tao lai cac bien ban bi loi trong 30 ngay qua.")
