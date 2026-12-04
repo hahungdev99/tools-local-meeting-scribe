@@ -758,6 +758,22 @@ def _wasapi_by_name(pa, wasapi, chosen, fallback, output):
     return fallback
 
 
+def _remove_tree(path, tries=15):
+    """rmtree that retries in the background while files are briefly locked."""
+    shutil.rmtree(path, ignore_errors=True)
+    if not os.path.exists(path):
+        return
+
+    def _retry():
+        for _ in range(tries):
+            time.sleep(2)
+            shutil.rmtree(path, ignore_errors=True)
+            if not os.path.exists(path):
+                return
+        log.warning("could not fully delete %s", path)
+    threading.Thread(target=_retry, daemon=True, name="rmtree").start()
+
+
 class Session:
     """One meeting = folder DATA_DIR\\YYYY\\MM\\DD\\<stamp> with chunks + session.json.
 
@@ -1024,7 +1040,15 @@ class Session:
         return self.recorded
 
     def discard(self):
-        shutil.rmtree(self.dir, ignore_errors=True)
+        """Delete the meeting folder. Mark it 'discarded' FIRST: if a file is still open (Whisper
+        reading a chunk, antivirus) and survives the delete, nothing may ever process it."""
+        try:
+            m = read_json(manifest_path(self.dir), {})
+            m["status"] = "discarded"
+            write_json(manifest_path(self.dir), m)
+        except OSError:
+            pass
+        _remove_tree(self.dir)
 
 
 # ---------------- transcription ----------------
@@ -1158,8 +1182,9 @@ def transcribe_chunk(sess_dir, wav):
     done = read_json(jpath)
     if done is not None:
         return done
-    if not os.path.exists(wav):
-        return None
+    man = read_json(manifest_path(sess_dir))
+    if man is None or man.get("status") == "discarded" or not os.path.exists(wav):
+        return None  # skipped/deleted meeting (a left-over file must never be processed)
     attempts = read_json(epath, {}).get("attempts", 0)
     if attempts >= MAX_ATTEMPTS:
         return None
