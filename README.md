@@ -91,6 +91,8 @@ Không thấy biên bản: bấm **"Kiểm tra ghi âm cuộc họp"**, chụp m
   - **"Gia hạn đăng nhập Claude"**: khi biên bản báo lỗi đăng nhập hoặc token sắp hết hạn; xong là các biên bản lỗi tự được tạo lại.
   - **"Tạo lại biên bản lỗi"**: tạo lại ngay các biên bản lỗi trong 30 ngày.
 - Có sự cố (không mở được mic, đổi tai nghe mà không ghi được, ổ đĩa đầy...) sẽ hiện thông báo **ngay trong lúc họp** để bạn sửa kịp.
+- Các thông báo **không hiện trên màn hình đang chia sẻ** trong Teams (và không có trong ảnh chụp màn hình): chỉ bạn thấy.
+- **Tự kiểm tra mỗi ngày** (lúc không họp): chương trình còn tự khởi động không, Claude còn đăng nhập được không, ổ đĩa, quyền micro của Windows, và đã nhiều ngày có mở Teams mà không ghi được cuộc họp nào. Có vấn đề thì hiện thông báo ghi rõ cách sửa, để không phải đến lúc cần biên bản mới biết là hỏng.
 - **Cập nhật bản mới**: bấm đúp `CAP_NHAT.cmd` trong thư mục `MeetingScribe` (giữ nguyên cấu hình và dữ liệu; cài bằng ZIP cũng được). Không cập nhật trong lúc đang họp.
 - **Gỡ cài đặt**: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được giữ lại.
 
@@ -135,7 +137,8 @@ Không thấy biên bản: bấm **"Kiểm tra ghi âm cuộc họp"**, chụp m
 | **Một file HTML** cho người đọc | `Documents\MeetingNotes\YYYY\MM\DD\Recap_*.html`: biên bản, transcript gốc (thu gọn), link tới thư mục dữ liệu. Claude lỗi thì HTML vẫn có transcript kèm cảnh báo |
 | Dữ liệu và log để trace | Audio, transcript, log từng cuộc họp ở `data\YYYY\MM\DD\<giờ>\`; log ứng dụng theo ngày ở `logs\YYYY\MM\` |
 | Tự chạy, tự hồi phục | Task Scheduler (khi đăng nhập + kiểm tra mỗi 5 phút) → tiến trình giám sát → tiến trình ghi. Máy chặn Task Scheduler thì tự chuyển sang khóa registry `Run` |
-| Riêng tư | Âm thanh không rời máy, lưu 16 kHz mono (~0,25 GB/giờ họp), tự xóa định kỳ sau 7 ngày (file chữ được giữ). Chỉ phần chữ của transcript được gửi lên Anthropic qua Claude Code. Lời nói **sau lúc rời Teams** (30 giây chờ xác nhận) bị bỏ khỏi transcript. Thông báo "biên bản đã sẵn sàng" chỉ hiện **khi không còn họp** (không lộ lên màn hình đang chia sẻ), không chiếm bàn phím, nút mặc định là "No" |
+| Tự kiểm tra hằng ngày | Lúc không họp, mỗi ngày một lần: task tự khởi động còn bật, Claude trả lời được (bỏ qua nếu 24 giờ qua đã có biên bản thành công; mất mạng không bị tính là lỗi), ổ đĩa còn ≥ 5 GB, Windows không chặn micro, Teams dùng mic ≥ 3 phút mà không có bản ghi, hoặc 5 ngày làm việc có mở Teams mà không ghi cuộc họp nào. Lỗi task / Claude phải lặp lại sau 1 giờ mới báo. Kết quả lưu ở `data\health.json`, hiện trong "Kiểm tra ghi âm cuộc họp" |
+| Riêng tư | Âm thanh không rời máy, lưu 16 kHz mono (~0,25 GB/giờ họp), tự xóa định kỳ sau 7 ngày (file chữ được giữ). Chỉ phần chữ của transcript được gửi lên Anthropic qua Claude Code. Lời nói **sau lúc rời Teams** (30 giây chờ xác nhận) bị bỏ khỏi transcript. Thông báo "biên bản đã sẵn sàng" chỉ hiện **khi không còn họp**; mọi thông báo **bị loại khỏi màn hình chia sẻ / ảnh chụp** (`WDA_EXCLUDEFROMCAPTURE`), không chiếm bàn phím |
 
 ## Cách hoạt động
 
