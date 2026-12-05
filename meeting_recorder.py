@@ -1680,7 +1680,13 @@ def make_recap(transcript_text, when=""):
     recap = validate_recap(out)
     if recap is None:
         log.warning("recap rejected (not in the expected format): %r", out[:300])
+    else:
+        global _last_recap_ok
+        _last_recap_ok = time.time()  # Claude proven to work: the daily health check skips its call
     return recap
+
+
+_last_recap_ok = 0.0
 
 
 RECAP_SECTIONS = ("## Mục tiêu cuộc họp", "## Nội dung chính", "## Quyết định đã chốt",
@@ -2099,12 +2105,279 @@ def check_token_expiry():
     left = (expires - datetime.date.today()).days
     if left > 30:
         return
-    log.warning("Claude token expires about %s (%d days left): run CAI_DAT.cmd, answer Y to the token step", expires, left)
+    log.warning("Claude token expires about %s (%d days left): Desktop 'Gia han dang nhap Claude'", expires, left)
     if NOTIFY:
         text = (f"Token đăng nhập Claude sẽ hết hạn khoảng {expires:%d/%m/%Y} (còn {max(left, 0)} ngày).\n\n"
-                "Sau ngày đó sẽ KHÔNG còn biên bản tự động. Hãy bấm đúp CAI_DAT.cmd trong thư mục cài "
-                "và chọn Y ở câu hỏi token để gia hạn (mất khoảng 1 phút).")
+                "Sau ngày đó sẽ KHÔNG còn biên bản tự động. Hãy bấm đúp lối tắt \"Gia hạn đăng nhập Claude\" "
+                "trên Desktop để gia hạn (mất khoảng 1 phút).")
         popup(text, 0x30)
+
+
+# ---------------- daily health check ----------------
+# Catches failures that would otherwise stay silent for weeks (the user only notices when a
+# recap is missing): autostart disabled by IT, Claude login/token no longer accepted, disk
+# filling up, microphone blocked in Windows privacy settings, a Teams call that was not recorded.
+
+HEALTH_FILE = os.path.join(DATA_DIR, "health.json")
+HEALTH_EVERY_SEC = 24 * 3600
+HEALTH_RECHECK_SEC = 3600       # a failed check is confirmed once more before the user is told
+HEALTH_FIRST_DELAY_SEC = 600    # not right at logon (network / Teams still starting)
+HEALTH_DISK_GB = 5.0
+HEALTH_MISSED_MIN_SEC = 180     # a Teams mic use this long without any recording = missed meeting
+TASK_NAME = "Teams Meeting Recorder"
+RUN_VALUE = "TeamsMeetingRecorder"
+
+HEALTH_TEXT = {
+    "autostart": "Chương trình KHÔNG còn tự khởi động cùng Windows (tác vụ bị tắt hoặc bị xóa). "
+                 "Khởi động lại máy là sẽ không ghi âm nữa.\n→ Bấm đúp CAI_DAT.cmd trong thư mục cài.",
+    "claude_missing": "Không tìm thấy Claude Code: cuộc họp vẫn được ghi và chép lời nhưng KHÔNG có biên bản.\n"
+                      "→ Bấm đúp CAI_DAT.cmd trong thư mục cài.",
+    "claude_auth": "Claude không chấp nhận đăng nhập (token hết hạn hoặc bị thu hồi): sẽ KHÔNG có biên bản mới.\n"
+                   "→ Bấm đúp \"Gia hạn đăng nhập Claude\" trên Desktop.",
+    "claude_error": "Claude không trả lời được: biên bản có thể không được tạo.\n"
+                    "→ Bấm đúp \"Gia hạn đăng nhập Claude\" trên Desktop; nếu vẫn lỗi, chụp \"Kiểm tra ghi âm cuộc họp\" gửi người hỗ trợ.",
+    "disk": "Ổ đĩa sắp đầy (còn {free:.1f} GB): sắp không ghi âm được nữa.\n→ Xóa bớt file không cần trên ổ C.",
+    "mic_privacy": "Windows đang CHẶN ứng dụng dùng micro: phần \"Tôi\" sẽ không được ghi.\n"
+                   "→ Settings > Privacy & security > Microphone: bật \"Microphone access\" và "
+                   "\"Let desktop apps access your microphone\".",
+    "no_mic": "Không tìm thấy micro nào trên máy: phần \"Tôi\" sẽ không được ghi.\n→ Cắm tai nghe / kiểm tra micro trong Windows.",
+    "missed": "Teams đã dùng micro lúc {when} ({mins} phút) nhưng chương trình KHÔNG ghi được cuộc họp đó.\n"
+              "→ Bấm đúp \"Kiểm tra ghi âm cuộc họp\" trên Desktop, chụp màn hình gửi người hỗ trợ.",
+    "quiet": "Đã {days} ngày làm việc (có mở Teams) mà chương trình không ghi được cuộc họp nào.\n"
+             "Nếu trong những ngày này bạn CÓ họp bằng app Teams, có thể chương trình không còn nhận ra cuộc họp "
+             "→ bấm đúp \"Kiểm tra ghi âm cuộc họp\" trên Desktop, chụp màn hình gửi người hỗ trợ. "
+             "Nếu bạn không họp thì bỏ qua thông báo này.",
+}
+HEALTH_QUIET_DAYS = 5           # weekdays with Teams running but no meeting seen -> ask the user
+TEAMS_DAYS_FILE = os.path.join(DATA_DIR, "teams_days.json")
+
+
+def note_teams_running():
+    """Remember the weekdays on which Teams was running (cheap, called hourly by the watcher)."""
+    if datetime.date.today().weekday() >= 5:
+        return
+    try:
+        if _teams_started_after() is None:
+            return
+    except Exception:
+        return
+    today = datetime.date.today().isoformat()
+    days = read_json(TEAMS_DAYS_FILE, []) or []
+    if today not in days:
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            write_json(TEAMS_DAYS_FILE, (days + [today])[-60:])
+        except OSError:
+            pass
+
+
+def _health_quiet(state):
+    """(marker, days) when Teams ran on >= HEALTH_QUIET_DAYS weekdays after the last meeting the
+    recorder saw (recorded, skipped, too short...) - a detection silently broken by a Teams update
+    would otherwise go unnoticed. Asked once per quiet streak."""
+    known = _known_meeting_starts()
+    last = datetime.date.fromtimestamp(max(known)).isoformat() if known else ""
+    days = [d for d in (read_json(TEAMS_DAYS_FILE, []) or []) if d > last]
+    if len(days) < HEALTH_QUIET_DAYS or state.get("quiet_reported") == (last or "none"):
+        return None
+    return last or "none", len(days)
+
+
+def _health_autostart():
+    """Problem key if nothing will start the recorder after the next logon."""
+    import subprocess
+    try:
+        r = subprocess.run(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"], capture_output=True,
+                           timeout=30, creationflags=CREATE_NO_WINDOW)
+        xml = r.stdout.decode("utf-16", "ignore") if r.stdout[:2] in (b"\xff\xfe", b"\xfe\xff") \
+            else r.stdout.decode("utf-8", "ignore")
+        if r.returncode == 0 and "<Exec>" in xml:
+            settings = xml.split("<Settings>", 1)[-1].split("</Settings>", 1)[0]
+            if "<Enabled>false</Enabled>" not in settings:
+                return None
+    except Exception as e:
+        log.warning("health: schtasks query failed: %s", e)
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Run") as k:
+            if winreg.QueryValueEx(k, RUN_VALUE)[0]:
+                return None
+    except OSError:
+        pass
+    return "autostart"
+
+
+_AUTH_HINTS = ("401", "403", "auth", "oauth", "token", "log in", "login", "unauthorized", "credential",
+               "invalid api key", "permission")
+_NET_HINTS = ("enotfound", "econnrefused", "econnreset", "etimedout", "network", "fetch failed",
+              "timed out", "timeout", "getaddrinfo", "socket", "proxy", "certificate", "unable to connect")
+
+
+def _health_claude():
+    """Problem key for Claude, None if fine, "offline" if only the network failed (not a popup)."""
+    import subprocess, tempfile
+    exe = find_claude()
+    if not exe:
+        return "claude_missing"
+    if time.time() - _last_recap_ok < HEALTH_EVERY_SEC:
+        return None  # a recap worked recently
+    try:
+        r = subprocess.run([exe, "-p", "Reply with the single word OK"] + CLAUDE_FLAGS,
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180,
+                           stdin=subprocess.DEVNULL, cwd=tempfile.gettempdir(), creationflags=CREATE_NO_WINDOW)
+    except subprocess.TimeoutExpired:
+        return "offline"
+    except Exception as e:
+        log.warning("health: claude check could not run: %s", e)
+        return "claude_error"
+    if r.returncode == 0 and (r.stdout or "").strip():
+        return None
+    msg = ((r.stderr or "") + " " + (r.stdout or "")).lower()
+    log.warning("health: claude check failed rc=%s: %s", r.returncode, msg.strip()[:300])
+    if any(h in msg for h in _NET_HINTS):
+        return "offline"
+    return "claude_auth" if any(h in msg for h in _AUTH_HINTS) else "claude_error"
+
+
+def _health_mic():
+    """mic_privacy if Windows blocks microphone access for desktop apps, no_mic if there is none."""
+    for sub in ("", r"\NonPackaged"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, MIC_KEY + sub) as k:
+                if str(winreg.QueryValueEx(k, "Value")[0]).lower() == "deny":
+                    return "mic_privacy"
+        except OSError:
+            pass
+    try:  # device list only: no stream is opened (no mic-in-use icon)
+        import comtypes
+        from pycaw.api.mmdeviceapi import IMMDeviceEnumerator
+        from pycaw.constants import CLSID_MMDeviceEnumerator
+        comtypes.CoInitialize()
+        try:
+            enum = comtypes.CoCreateInstance(CLSID_MMDeviceEnumerator, IMMDeviceEnumerator,
+                                             comtypes.CLSCTX_INPROC_SERVER)
+            coll = enum.EnumAudioEndpoints(1, 1)  # eCapture, DEVICE_STATE_ACTIVE
+            if coll.GetCount() == 0:
+                return "no_mic"
+        finally:
+            comtypes.CoUninitialize()
+    except Exception as e:
+        log.warning("health: microphone list failed: %s", e)
+    return None
+
+
+def _teams_mic_uses():
+    """(start, stop) epoch of the last FINISHED mic use of each Teams entry in the ConsentStore."""
+    out = []
+    try:
+        root = winreg.OpenKey(winreg.HKEY_CURRENT_USER, MIC_KEY)
+    except OSError:
+        return out
+    keys = []
+    with root:
+        keys += [(MIC_KEY, n) for n in _subkeys(root) if "teams" in n.lower()]
+        try:
+            with winreg.OpenKey(root, "NonPackaged") as np_key:
+                keys += [(MIC_KEY + r"\NonPackaged", n) for n in _subkeys(np_key) if "teams" in n.lower()]
+        except OSError:
+            pass
+    for parent, n in keys:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, parent + "\\" + n) as k:
+                start = winreg.QueryValueEx(k, "LastUsedTimeStart")[0]
+                stop = winreg.QueryValueEx(k, "LastUsedTimeStop")[0]
+            if start > 0 and stop > start:
+                out.append((_filetime_to_epoch(start), _filetime_to_epoch(stop)))
+        except OSError:
+            pass
+    return out
+
+
+def _known_meeting_starts():
+    """Start times (epoch) of every meeting the recorder saw: session folders + the index of
+    skipped / too short / declined calls."""
+    starts = []
+    for d in glob.glob(os.path.join(DATA_DIR, "*", "*", "*", "*")):
+        try:
+            starts.append(datetime.datetime.strptime(os.path.basename(d), "%Y-%m-%d_%H%M%S").timestamp())
+        except ValueError:
+            pass
+    try:
+        with open(os.path.join(DATA_DIR, "meetings_index.jsonl"), encoding="utf-8") as f:
+            for line in f:
+                try:
+                    starts.append(datetime.datetime.strptime(json.loads(line)["stamp"], "%Y-%m-%d_%H%M%S").timestamp())
+                except (ValueError, KeyError, TypeError):
+                    pass
+    except OSError:
+        pass
+    return starts
+
+
+def _health_missed(watching_since, reported):
+    """(key, info) for the latest Teams mic use >= HEALTH_MISSED_MIN_SEC while this watcher ran
+    that no recording covers, else None. `reported` = start times already told to the user."""
+    known = _known_meeting_starts()
+    for start, stop in sorted(_teams_mic_uses(), reverse=True):
+        if stop - start < HEALTH_MISSED_MIN_SEC or start < watching_since or time.time() - stop > 7 * 86400:
+            continue
+        if int(start) in reported:
+            continue
+        if not any(start - 600 <= k <= stop + 60 for k in known):
+            return int(start), {"when": f"{datetime.datetime.fromtimestamp(start):%H:%M %d/%m}",
+                                "mins": max(1, int((stop - start) // 60))}
+    return None
+
+
+def daily_health_check(watching_since, state):
+    """Run the checks, return the problems to show: {key: format args}. `state` (health.json) keeps
+    the pending (unconfirmed) problems and the missed meetings already reported."""
+    found = {}
+    k = _health_autostart()
+    if k:
+        found[k] = {}
+    k = _health_claude()
+    if k and k != "offline":
+        found[k] = {}
+    free = disk_free_gb()
+    if free < HEALTH_DISK_GB:
+        found["disk"] = {"free": free}
+    k = _health_mic()
+    if k:
+        found[k] = {}
+    reported = set(state.get("missed_reported", []))
+    missed = _health_missed(watching_since, reported)
+    if missed:
+        found["missed"] = missed[1]
+        state["missed_reported"] = sorted(reported | {missed[0]})[-50:]
+    quiet = None if missed else _health_quiet(state)
+    if quiet:
+        found["quiet"] = {"days": quiet[1]}
+        state["quiet_reported"] = quiet[0]
+    # a problem is shown only when seen on two checks in a row (one hour apart): a reboot in
+    # progress, a network blip or schtasks being slow must not scare the user
+    pending = set(state.get("pending", []))
+    show = {k: v for k, v in found.items() if k in pending or k in ("missed", "quiet", "disk", "mic_privacy")}
+    state["pending"] = sorted(k for k in found if k not in show)
+    state["last_problems"] = sorted(found)
+    state["last_check"] = iso(now())
+    log.info("health check: %s", ", ".join(sorted(found)) or "all OK")
+    return show
+
+
+def run_health_check(watching_since):
+    """Thread body: check, store the result, pop up the confirmed problems (deferred: never
+    during a meeting). Returns the delay until the next check."""
+    state = read_json(HEALTH_FILE, {}) or {}
+    show = daily_health_check(watching_since, state)
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        write_json(HEALTH_FILE, state)
+    except OSError:
+        pass
+    if show and NOTIFY:
+        lines = [HEALTH_TEXT[k].format(**v) for k, v in show.items()]
+        popup("TỰ KIỂM TRA: có vấn đề cần sửa\n\n" + "\n\n".join(lines), 0x30, key="health")
+    return HEALTH_RECHECK_SEC if state.get("pending") else HEALTH_EVERY_SEC
 
 
 def delete_audio(sess_dir, transcribed_only=False):
@@ -2947,6 +3220,11 @@ def watch():
     last_beat = last_clean = loop_errors = 0
     last_retry = time.time()  # pending sessions were just queued above
     last_token_check = None
+    watching_since = time.time()
+    health_due = max(watching_since + HEALTH_FIRST_DELAY_SEC,
+                     float((read_json(HEALTH_FILE, {}) or {}).get("next_due", 0)))
+    health_thread = None
+    last_teams_note = 0.0
     last_poll = time.time()
     silence_block = skip_block = start_warned = disk_warned = continuing = False
     block_since = continuing_since = 0.0
@@ -2999,6 +3277,28 @@ def watch():
             except Exception:
                 log.exception("token expiry check failed")
             last_token_check = datetime.date.today()
+        if t - last_teams_note > 3600:
+            note_teams_running()
+            last_teams_note = t
+        if t >= health_due and sess is None and not (health_thread and health_thread.is_alive()):
+            health_due = t + HEALTH_EVERY_SEC  # replaced by the thread's own schedule
+
+            def _health():
+                nonlocal health_due
+                try:
+                    delay = run_health_check(watching_since)
+                except Exception:
+                    log.exception("health check failed")
+                    delay = HEALTH_EVERY_SEC
+                health_due = time.time() + delay
+                st = read_json(HEALTH_FILE, {}) or {}
+                st["next_due"] = health_due
+                try:
+                    write_json(HEALTH_FILE, st)
+                except OSError:
+                    pass
+            health_thread = threading.Thread(target=_health, daemon=True, name="health")
+            health_thread.start()
         try:
             active = in_teams_call()
             (_teams_call.set if active else _teams_call.clear)()
@@ -3046,6 +3346,7 @@ def watch():
             elif active:                                       # next meeting starts: never record it
                 remove_skip_flag()
                 log.info("meeting skipped before recording (skip requested %.0fs earlier)", flag_age)
+                log_meeting_event(f"{now():%Y-%m-%d_%H%M%S}", "skipped")  # also: not a "missed" call
                 popup(SKIPPED_TEXT, 0x40, defer=False)
                 on_cnt, skip_block = 0, True
             blocked = skip_block or silence_block

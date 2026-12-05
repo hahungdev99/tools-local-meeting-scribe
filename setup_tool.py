@@ -484,6 +484,13 @@ def _status_details(lines=15):
     size = sum(os.path.getsize(w) for w in wavs if os.path.exists(w))
     print(f"        audio on disk: {size / 1e9:.1f} GB in {len(wavs)} file(s) "
           f"(limit {s.get('audio_max_gb') or 20} GB, oldest deleted first; also deleted after audio_keep_days)")
+    try:
+        with open(os.path.join(base, "data", "health.json"), encoding="utf-8") as f:
+            h = json.load(f)
+        print(f"        daily self-check: last {h.get('last_check', '?')[:16].replace('T', ' ')}, "
+              f"problems: {', '.join(h.get('last_problems') or []) or 'none'}")
+    except (OSError, ValueError, AttributeError):
+        print("        daily self-check: not run yet (first run ~10 min after the recorder starts)")
 
     print(f"\nLatest meetings ({os.path.join(base, 'data')}):")
     mans = sorted(glob.glob(os.path.join(base, "data", "*", "*", "*", "*", "session.json")),
