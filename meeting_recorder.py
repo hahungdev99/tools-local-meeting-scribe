@@ -1877,6 +1877,7 @@ class Notifier(threading.Thread):
         self.ready = threading.Event()
         self.ok = False
         self.cards = []
+        self._affinity_warned = False
 
     def run(self):
         import ctypes
@@ -1972,6 +1973,12 @@ class Notifier(threading.Thread):
             u32 = ctypes.windll.user32
             hwnd = u32.GetParent(w.winfo_id()) or w.winfo_id()
             u32.SetWindowLongW(hwnd, -20, u32.GetWindowLongW(hwnd, -20) | 0x08000000 | 0x00000080)
+            # hidden from screen sharing / screenshots (the user still sees it): WDA_EXCLUDEFROMCAPTURE
+            # (Windows 10 2004+), else WDA_MONITOR (captured as a black box, text still hidden)
+            if not u32.SetWindowDisplayAffinity(hwnd, 0x11) and not u32.SetWindowDisplayAffinity(hwnd, 0x01) \
+                    and not self._affinity_warned:
+                self._affinity_warned = True
+                log.warning("notification card could not be hidden from screen sharing")
         except Exception:
             pass
         self.cards.append(card)
