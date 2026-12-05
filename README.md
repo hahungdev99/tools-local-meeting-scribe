@@ -8,32 +8,110 @@ Cài đặt và vận hành **chỉ bằng Command Prompt (cmd)**: không cần 
 
 ---
 
-## Dành cho người không biết code (3 bước)
+## Hướng dẫn cài đặt từng bước (cho người không biết code)
 
-1. **Tải về:** trên trang GitHub bấm **Code → Download ZIP**, giải nén vào một thư mục cố định, ví dụ `C:\Users\<tên bạn>\MeetingScribe`. Đừng để trong Downloads rồi xóa.
-2. **Bấm đúp `CAI_DAT.cmd`** và làm theo chữ trên màn hình:
-   - Tự cài Python và Claude Code nếu máy chưa có. Không cần quyền admin, không cần PowerShell.
-   - Lần đầu mất khoảng 10–30 phút. Cứ để cửa sổ chạy.
-   - Khi được hỏi, đăng nhập tài khoản Claude trên trình duyệt.
-   - **Câu hỏi "token dài hạn": chọn `Y`.** Đăng nhập thường tự hết hạn sau vài ngày; không có token thì sau vài ngày sẽ không còn biên bản tự động.
-   - Có thể chọn ghi thử 60 giây để kiểm tra.
-3. **Xong.** Từ nay cứ họp Teams (app desktop) bình thường:
-   - Không cần mở hay bật gì, kể cả sau khi khởi động lại máy.
-   - Sau khoảng 45 giây trong cuộc họp, một **thông báo nhỏ ở góc dưới bên phải** hỏi **"Có GHI ÂM và TÓM TẮT cuộc họp này không?"**: **Có, ghi âm** = ghi như bình thường, **Không ghi** = xóa phần vừa ghi, không tạo biên bản (cuộc gọi nhanh, chuyện riêng). Không bấm gì, bấm ✕ hoặc cúp máy trước khi trả lời = tự động ghi. Chuông gọi hay cuộc gọi dưới 45 giây sẽ không hỏi.
-   - Rời họp rồi quay lại trong 3 phút: thông báo hỏi **"Cùng cuộc họp"** (ghi tiếp vào cùng biên bản, mặc định) hay **"Cuộc họp khác"** (tách thành biên bản riêng và hỏi có ghi âm không).
-   - Vài phút sau khi rời họp sẽ hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"**
-   - Trên Desktop có 5 lối tắt:
-     - **"Biên bản cuộc họp"**: trang **Danh sách cuộc họp**, ghi trạng thái từng cuộc bằng tiếng Việt (có biên bản / không có lời nói / đã bỏ qua / lỗi, sẽ thử lại lúc mấy giờ) và link mở biên bản. Tên file biên bản có chủ đề cuộc họp.
-     - **"Kiểm tra ghi âm cuộc họp"**: dòng **KẾT LUẬN** ở đầu cho biết mọi thứ bình thường hay cần sửa gì.
-     - **"Bỏ qua cuộc họp này (không ghi âm)"**: cuộc họp riêng tư, phần đã ghi bị xóa.
-     - **"Gia hạn đăng nhập Claude"**: khi biên bản báo lỗi đăng nhập; xong là các biên bản lỗi tự được tạo lại.
-     - **"Tạo lại biên bản lỗi"**: tạo lại ngay các biên bản lỗi trong 30 ngày.
-   - **Cập nhật bản mới**: bấm đúp `CAP_NHAT.cmd` trong thư mục cài (giữ nguyên cấu hình và dữ liệu; cài bằng ZIP cũng được).
-   - Có sự cố (không mở được mic, đổi tai nghe mà không ghi được, ổ đĩa đầy...) sẽ hiện thông báo **ngay trong lúc họp** để bạn sửa kịp.
+Chỉ làm **một lần**, khoảng 30–45 phút (phần lớn là chờ tải). Xong là máy tự ghi mọi cuộc họp Teams, kể cả sau khi khởi động lại máy. Không cần quyền admin, không cần PowerShell, không cần gõ lệnh.
 
-Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được giữ lại.
+### Bước 0. Chuẩn bị
+
+- [ ] **Windows 10 hoặc 11**, họp bằng **app Teams desktop** (Teams mở thành cửa sổ riêng, không phải một tab trong Chrome/Edge).
+- [ ] **Tài khoản Claude có Claude Code** (gói Pro, Max, Team hoặc Enterprise) và biết email/mật khẩu đăng nhập.
+- [ ] **Ổ C còn trống ít nhất 10 GB** (thư viện + model ~5 GB, audio tối đa 20 GB nhưng tự dọn).
+- [ ] **Mạng tải được** từ python.org, pypi.org, huggingface.co, claude.ai. Mạng công ty có proxy: xem [Lỗi thường gặp khi cài](#lỗi-thường-gặp-khi-cài).
+- [ ] Máy có card NVIDIA thì chép lời nhanh hơn nhiều; không có vẫn chạy (bằng CPU).
+
+### Bước 1. Tải code về một thư mục cố định
+
+**Cách A: tải ZIP (dễ nhất)**
+
+1. Mở trang https://github.com/hahungdev99/tools-local-meeting-scribe, bấm nút xanh **Code → Download ZIP**.
+2. Vào thư mục Downloads, **chuột phải file ZIP → Properties → tick "Unblock" (Bỏ chặn) → OK** (nếu không thấy ô này thì bỏ qua). Bước này tránh Windows hỏi "Windows protected your PC" khi chạy.
+3. Mở File Explorer, gõ `%USERPROFILE%` vào thanh địa chỉ rồi Enter. Tạo thư mục mới tên **`MeetingScribe`**.
+4. Mở file ZIP, vào thư mục `tools-local-meeting-scribe-main` bên trong, **chọn tất cả (Ctrl+A) → copy → dán vào `MeetingScribe`**.
+5. Kiểm tra: phải có file `C:\Users\<tên bạn>\MeetingScribe\CAI_DAT.cmd`.
+
+**Cách B: dùng git** (nếu máy có git), mở cmd và gõ:
+
+```cmd
+git clone https://github.com/hahungdev99/tools-local-meeting-scribe.git "%USERPROFILE%\MeetingScribe"
+```
+
+> **Không** để trong Downloads hay Desktop, và **không đổi tên / di chuyển** thư mục sau khi cài: chương trình tự khởi động từ đúng thư mục này. Lỡ di chuyển thì bấm đúp lại `CAI_DAT.cmd` ở chỗ mới.
+
+### Bước 2. Bấm đúp `CAI_DAT.cmd`
+
+Một cửa sổ đen mở ra. **Đừng tắt nó** cho tới khi thấy chữ `CAI DAT XONG`. Các bước sẽ lần lượt hiện ra như sau:
+
+| # | Trên màn hình hiện | Bạn làm gì |
+|---|---|---|
+| 1 | `Python not found - installing Python 3.12 ...` (chỉ khi máy chưa có Python) | Chờ ~2 phút |
+| 2 | `Creating .venv ...`, rồi rất nhiều dòng chữ chạy (cài thư viện) | Chờ 5–15 phút |
+| 3 | `NVIDIA GPU mode: installing CUDA libraries (~2 GB)` hoặc `CPU mode` | Chờ |
+| 4 | `Downloading Whisper model (once, ~3 GB) ...` | Chờ 5–15 phút tùy mạng |
+| 5 | `Claude Code not found - installing it ...` (chỉ khi máy chưa có Claude Code) | Chờ |
+| 6 | `Claude needs a one-time login` (chỉ khi chưa đăng nhập Claude) | Nhấn phím bất kỳ. Cửa sổ Claude mở ra: làm theo màn hình (Enter để chọn mặc định), chọn **đăng nhập bằng tài khoản Claude**, trình duyệt mở trang đăng nhập → đăng nhập → cho phép (Authorize). Khi về lại khung chat của Claude, gõ **`/exit`** rồi Enter |
+| 7 | Đăng ký tự khởi động, tạo lối tắt trên Desktop | Không cần làm gì |
+| 8 | `Tao token dang nhap Claude dai han [Y,N]?` | **Nhấn `Y`** (bắt buộc để chạy lâu dài, xem bên dưới) |
+| 9 | `Ghi thu ngay bay gio [Y,N]?` | Nhấn `Y`, rồi **nói vài câu** hoặc **mở một video có tiếng nói** trong 60 giây. Chờ thêm vài phút: thấy `GHI THU THANH CONG` và biên bản thử tự mở ra là đạt |
+| 10 | `CAI DAT XONG` | Nhấn phím bất kỳ để đóng |
+
+**Bước token (dòng 8), làm như sau:**
+
+1. Nhấn phím bất kỳ: trình duyệt mở trang đăng nhập Claude. Đăng nhập và cho phép.
+2. Cửa sổ đen hiện một **token dài bắt đầu bằng `sk-ant-oat01-`**. Dùng chuột **bôi đen toàn bộ token** (có thể xuống nhiều dòng) rồi nhấn **Ctrl+C** (hoặc Enter).
+3. Ở dòng `Dan token vao day ...`: **chuột phải** (hoặc Ctrl+V) để dán, rồi Enter.
+4. Chương trình tự kiểm tra token với Claude rồi mới lưu. Báo lỗi thì làm lại bằng lối tắt **"Gia hạn đăng nhập Claude"** trên Desktop.
+
+Vì sao cần token: đăng nhập Claude thông thường **tự hết hạn sau vài ngày**, sau đó sẽ không còn biên bản tự động. Token dài hạn dùng được **1 năm**; còn 30 ngày trước khi hết hạn, chương trình hiện thông báo nhắc gia hạn. Đừng gửi token cho người khác.
+
+### Bước 3. Kiểm tra
+
+Bấm đúp lối tắt **"Kiểm tra ghi âm cuộc họp"** trên Desktop. Dòng đầu tiên phải là **`KET LUAN: Moi thu binh thuong.`** Nếu có vấn đề, cửa sổ ghi rõ cần làm gì (thường là bấm một lối tắt hoặc bấm lại `CAI_DAT.cmd`).
+
+### Bước 4. Thử với một cuộc họp thật (5 phút)
+
+1. Trong Teams: **Lịch (Calendar) → Họp ngay (Meet now) → Bắt đầu cuộc họp**.
+2. Sau khoảng 45 giây, góc dưới bên phải hiện câu hỏi có ghi âm không: bấm **"Có, ghi âm"** (hoặc để yên).
+3. **Bật mic và nói thật** trong 2–3 phút, ví dụ: *"Hôm nay họp về báo cáo tháng. Anh Nam làm bản nháp trước thứ Sáu."*
+4. Rời cuộc họp. Khoảng **4–5 phút** sau hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"** → bấm mở.
+5. Biên bản cũng có trong lối tắt **"Biên bản cuộc họp"** trên Desktop.
+
+Không thấy biên bản: bấm **"Kiểm tra ghi âm cuộc họp"**, chụp màn hình gửi người hỗ trợ.
+
+### Bước 5. Từ nay trở đi: tự động hoàn toàn
+
+- **Không cần mở hay bật gì**, kể cả sau khi khởi động lại máy: chương trình tự chạy khi bạn đăng nhập Windows và tự kiểm tra lại mỗi 5 phút. Muốn chắc chắn sau khi khởi động lại: bấm "Kiểm tra ghi âm cuộc họp".
+- Sau khoảng 45 giây trong cuộc họp, một **thông báo nhỏ ở góc dưới bên phải** hỏi **"Có GHI ÂM và TÓM TẮT cuộc họp này không?"**: **Có, ghi âm** = ghi như bình thường, **Không ghi** = xóa phần vừa ghi, không tạo biên bản (cuộc gọi nhanh, chuyện riêng). Không bấm gì, bấm ✕ hoặc cúp máy trước khi trả lời = tự động ghi. Chuông gọi hay cuộc gọi dưới 45 giây sẽ không hỏi.
+- Rời họp rồi quay lại trong 3 phút: thông báo hỏi **"Cùng cuộc họp"** (ghi tiếp vào cùng biên bản, mặc định) hay **"Cuộc họp khác"** (tách thành biên bản riêng và hỏi có ghi âm không).
+- Vài phút sau khi rời họp sẽ hiện thông báo **"Biên bản cuộc họp đã sẵn sàng. Mở ngay?"** (chỉ hiện khi bạn không còn trong cuộc họp, để không lộ lên màn hình đang chia sẻ).
+- Trên Desktop có 5 lối tắt:
+  - **"Biên bản cuộc họp"**: trang **Danh sách cuộc họp**, ghi trạng thái từng cuộc bằng tiếng Việt (có biên bản / không có lời nói / đã bỏ qua / lỗi, sẽ thử lại lúc mấy giờ) và link mở biên bản. Tên file biên bản có chủ đề cuộc họp.
+  - **"Kiểm tra ghi âm cuộc họp"**: dòng **KẾT LUẬN** ở đầu cho biết mọi thứ bình thường hay cần sửa gì.
+  - **"Bỏ qua cuộc họp này (không ghi âm)"**: cuộc họp riêng tư, phần đã ghi bị xóa (bấm trước khi vào họp cũng được, có hiệu lực 5 phút).
+  - **"Gia hạn đăng nhập Claude"**: khi biên bản báo lỗi đăng nhập hoặc token sắp hết hạn; xong là các biên bản lỗi tự được tạo lại.
+  - **"Tạo lại biên bản lỗi"**: tạo lại ngay các biên bản lỗi trong 30 ngày.
+- Có sự cố (không mở được mic, đổi tai nghe mà không ghi được, ổ đĩa đầy...) sẽ hiện thông báo **ngay trong lúc họp** để bạn sửa kịp.
+- **Cập nhật bản mới**: bấm đúp `CAP_NHAT.cmd` trong thư mục `MeetingScribe` (giữ nguyên cấu hình và dữ liệu; cài bằng ZIP cũng được). Không cập nhật trong lúc đang họp.
+- **Gỡ cài đặt**: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được giữ lại.
 
 > Hãy báo cho người tham dự biết cuộc họp đang được ghi âm.
+
+### Lỗi thường gặp khi cài
+
+`CAI_DAT.cmd` **chạy lại bao nhiêu lần cũng được**: phần đã cài xong được bỏ qua, chỉ làm tiếp phần còn thiếu.
+
+| Hiện tượng | Cách xử lý |
+|---|---|
+| "Windows protected your PC" (màn hình xanh) | Bấm **More info (Thông tin thêm) → Run anyway (Vẫn chạy)**. Hoặc làm lại Bước 1 với thao tác "Unblock" file ZIP |
+| Cửa sổ đen hiện rồi tắt ngay | Bạn đang chạy file **bên trong ZIP**: giải nén / copy ra thư mục `MeetingScribe` trước (Bước 1) |
+| `CAI DAT KHONG THANH CONG`, có chữ `connection`, `SSL`, `timed out`, `ProxyError` | Mạng công ty chặn hoặc cần proxy. Hỏi IT địa chỉ proxy, mở **cmd** và gõ lần lượt: `set HTTPS_PROXY=http://<proxy>:<port>` rồi `"%USERPROFILE%\MeetingScribe\CAI_DAT.cmd"` |
+| `CAI DAT KHONG THANH CONG`, có chữ `No space left` / `not enough space` | Dọn ổ C cho trống ≥ 10 GB rồi bấm lại `CAI_DAT.cmd` |
+| `ERROR: Python could not be installed automatically` | Tải Python 3.12 từ python.org, khi cài **tick "Add python.exe to PATH"**, rồi bấm lại `CAI_DAT.cmd` |
+| `WARNING: Claude Code could not be installed` | Ghi âm và chép lời vẫn chạy, chỉ thiếu biên bản. Cài Claude Code theo hướng dẫn chính thức (code.claude.com/docs, bản cho **CMD**), rồi bấm lại `CAI_DAT.cmd` |
+| `WARNING: Claude login could not be verified` | Tài khoản chưa đăng nhập hoặc không có quyền Claude Code. Mở cmd, gõ `claude`, đăng nhập, gõ `/exit`; sau đó bấm lối tắt **"Gia hạn đăng nhập Claude"** |
+| Ghi thử: `KHONG nghe thay tieng noi` | Nói to hơn hoặc mở video có tiếng trong lúc ghi. Kiểm tra **Settings → Privacy & security → Microphone**: bật "Microphone access" và "Let desktop apps access your microphone" |
+| Ghi thử: `GHI THU THAT BAI` / `no recording was created` / `-9996` | Phần mềm diệt virus (vd. Kaspersky) chặn Python mở mic/loa. Nhờ IT thêm ngoại lệ cho `%USERPROFILE%\MeetingScribe\.venv\Scripts\python.exe` và `pythonw.exe`. **Không** tự tắt antivirus |
+| Ghi thử thành công nhưng báo Claude chưa tạo được biên bản | Bấm lối tắt **"Gia hạn đăng nhập Claude"** và làm lại bước token |
 
 ---
 
@@ -53,7 +131,7 @@ Gỡ cài đặt: bấm đúp `GO_CAI_DAT.cmd`. Biên bản đã có được gi
 | Biên bản minh bạch | HTML ghi rõ **mọi khoảng không ghi âm được** (giờ, độ dài, lý do), "thời lượng họp" và "thời gian có âm thanh", và cảnh báo khi luồng loa hoặc mic im lặng cả cuộc họp |
 | Claude chỉ tóm tắt khi họp **thật sự** xong | Chỉ khi hết 3 phút chờ mà không vào lại, và mọi đoạn đã chép lời xong. Xem [Khi nào Claude được tóm tắt](#khi-nào-claude-được-tóm-tắt) |
 | Biên bản theo mẫu **Action-Oriented Minutes** | Mẫu biên bản doanh nghiệp phổ biến (Atlassian, Asana): Mục tiêu · Nội dung chính (theo chủ đề) · Quyết định đã chốt · Việc cần làm (bảng: Việc / Người phụ trách / Hạn, mỗi việc đúng 1 người) · Câu hỏi còn mở · Độ tin cậy. Đổi mẫu: sửa `RECAP_PROMPT` trong `meeting_recorder.py` |
-| Chịu lỗi | Một đoạn lỗi Whisper chỉ mất đoạn đó (tự thử lại tối đa 3 lần, kể cả khi Whisper làm sập chương trình). Script chết giữa cuộc họp → tự bật lại trong ~10 giây và **nhận lại** cuộc họp đang dở. Lỗi tạm thời (file bị khóa...) không cắt đôi cuộc họp. Tắt máy/khởi động lại → lần chạy sau tự xử lý nốt. Claude lỗi (mất mạng, hết lượt) → **tự thử lại mỗi giờ trong 3 ngày**. Claude trả về câu báo lỗi thay vì biên bản → bị loại, coi là lỗi để thử lại. `settings.ini` gõ sai một dòng → dùng giá trị mặc định, ghi cảnh báo vào log |
+| Chịu lỗi | Một đoạn lỗi Whisper chỉ mất đoạn đó (tự thử lại tối đa 3 lần, kể cả khi Whisper làm sập chương trình). Script chết giữa cuộc họp → tự bật lại trong ~10 giây và **nhận lại** cuộc họp đang dở. Lỗi tạm thời (file bị khóa...) không cắt đôi cuộc họp. Tắt máy/khởi động lại → lần chạy sau tự xử lý nốt. Claude lỗi (mất mạng, hết lượt, token hết hạn) → **tự thử lại mỗi giờ trong 3 ngày, sau đó mỗi ngày tới 30 ngày**, và tạo lại ngay khi một biên bản khác chạy được. Claude trả về câu báo lỗi thay vì biên bản → bị loại, coi là lỗi để thử lại. `settings.ini` gõ sai một dòng → dùng giá trị mặc định, ghi cảnh báo vào log |
 | **Một file HTML** cho người đọc | `Documents\MeetingNotes\YYYY\MM\DD\Recap_*.html`: biên bản, transcript gốc (thu gọn), link tới thư mục dữ liệu. Claude lỗi thì HTML vẫn có transcript kèm cảnh báo |
 | Dữ liệu và log để trace | Audio, transcript, log từng cuộc họp ở `data\YYYY\MM\DD\<giờ>\`; log ứng dụng theo ngày ở `logs\YYYY\MM\` |
 | Tự chạy, tự hồi phục | Task Scheduler (khi đăng nhập + kiểm tra mỗi 5 phút) → tiến trình giám sát → tiến trình ghi. Máy chặn Task Scheduler thì tự chuyển sang khóa registry `Run` |
@@ -78,7 +156,7 @@ GHI ÂM ──► chunk_001 ──► chunk_002 ──► ... (mỗi file chunk_
    │
    │  Teams nhả âm thanh ≥ 30 giây
    ▼
-TẠM DỪNG ghi, chờ 5 phút ──► Teams quay lại? ──► có: GHI TIẾP, cùng cuộc họp
+TẠM DỪNG ghi, chờ 3 phút ──► Teams quay lại? ──► có: GHI TIẾP, cùng cuộc họp
    │ không
    ▼
 Chép nốt đoạn cuối + gộp ──► transcript.md ──► claude -p ──► Recap_*.html
@@ -94,7 +172,7 @@ Cuộc họp dài thì file cứ sinh ra liên tục, nhưng **mỗi file chỉ 
 
 Log ghi rõ từng mốc: `chunk_00X closed -> transcription queued` → `Teams audio released -> recording paused` → (`Teams back -> recording resumed`) → `meeting over -> finalize queued` → `all N chunk files processed -> Claude recap` → `finalized`.
 
-Lưu ý: hai cuộc họp liền nhau (rời cuộc A rồi vào cuộc B trong vòng `end_grace_min` phút) hiện **bị gộp chung một biên bản**. Đang thu thập tiêu đề cửa sổ Teams (`session.log`, dòng `Teams windows:`) để tự tách theo tên cuộc họp ở bản sau.
+Hai cuộc họp liền nhau (rời cuộc A rồi vào cuộc B trong vòng `end_grace_min` phút): khi vào lại, thông báo hỏi **"Cùng cuộc họp"** hay **"Cuộc họp khác"**; chọn "Cuộc họp khác" thì phần mới được tách thành biên bản riêng. Không trả lời = coi là cùng cuộc họp.
 
 ### Bạn sẽ thấy gì
 
@@ -136,9 +214,9 @@ Cuối mỗi file HTML có link **"Dữ liệu gốc"** mở thẳng thư mục 
 
 ---
 
-## Cài đặt
+## Cài đặt thủ công (cho người rành kỹ thuật)
 
-Mọi lệnh dưới đây chạy trong **Command Prompt** (`Win + R` → gõ `cmd` → Enter). Chạy trong PowerShell hay Windows Terminal cũng được.
+Người dùng bình thường chỉ cần [hướng dẫn từng bước](#hướng-dẫn-cài-đặt-từng-bước-cho-người-không-biết-code) ở trên. Phần này giải thích từng việc `CAI_DAT.cmd` làm, để cài tay hoặc sửa lỗi. Mọi lệnh dưới đây chạy trong **Command Prompt** (`Win + R` → gõ `cmd` → Enter). Chạy trong PowerShell hay Windows Terminal cũng được.
 
 ### 1. Cài Python
 
@@ -176,7 +254,7 @@ setx CLAUDE_CODE_OAUTH_TOKEN "<dán token vào đây>"
 **Token có hạn 1 năm** (theo tài liệu Claude Code; không chọn được thời hạn dài hơn, cũng không có lệnh xem ngày hết hạn). Khi tạo token qua `CAI_DAT.cmd`, ngày tạo được lưu vào `CLAUDE_CODE_OAUTH_TOKEN_CREATED`:
 - `status.cmd` hiện ngày hết hạn ước tính.
 - **Còn 30 ngày thì trình ghi hiện thông báo nhắc** (mỗi ngày một lần).
-- Gia hạn: bấm đúp lại `CAI_DAT.cmd`, chọn `Y` ở câu hỏi token.
+- Gia hạn: bấm đúp lối tắt **"Gia hạn đăng nhập Claude"** trên Desktop (`scripts\gia_han_token.cmd`).
 
 ### 3. Lấy code và chạy installer
 
@@ -273,7 +351,7 @@ INFO whisper model released
 Phục hồi dữ liệu:
 - Watcher chết **giữa cuộc họp** và được bật lại trong 5 phút → **nhận lại** cuộc họp đó, ghi tiếp vào cùng biên bản.
 - Tắt máy giữa cuộc họp → lần đăng nhập sau xử lý nốt phần đã ghi và ra biên bản (có cảnh báo "bị dừng đột ngột").
-- Claude lỗi → HTML có transcript + cảnh báo; tự thử lại ở các lần khởi động sau (tối đa 3 lần), hoặc chạy `scripts\reprocess.cmd`.
+- Claude lỗi → HTML có transcript + cảnh báo; tự thử lại mỗi giờ trong 3 ngày rồi mỗi ngày tới 30 ngày, hoặc bấm "Tạo lại biên bản lỗi" / chạy `scripts\reprocess.cmd`.
 
 `scripts\status.cmd` cho biết đang dùng cơ chế nào, task có bị **Disabled** không, có bao nhiêu tiến trình đang chạy, và dòng `alive` cuối cùng (ghi mỗi 30 phút).
 
@@ -362,10 +440,10 @@ Bắt đầu bằng `scripts\status.cmd`, rồi mở `session.log` trong thư m�
 | `pip` lỗi kết nối khi cài | Mạng công ty chặn/proxy | Đặt `set HTTPS_PROXY=http://proxy:port` rồi chạy lại `install.cmd` |
 | `unexpected keyword argument 'metadata_errors'` | PyAV quá mới | `.venv\Scripts\python.exe -m pip install av==18.1.1` |
 | `CUDA failed (...) -> CPU int8` | Không có GPU NVIDIA, thiếu thư viện CUDA, lỗi driver | `scripts\install.cmd --gpu`, cập nhật driver; hoặc đặt `model = large-v3-turbo` |
-| HTML có cảnh báo "Chưa tạo được biên bản" | Claude Code chưa đăng nhập / token hết hạn / mất mạng | Chạy lại lệnh test ở bước 2, `claude setup-token`, rồi `reprocess.cmd` |
+| HTML có cảnh báo "Chưa tạo được biên bản" | Claude Code chưa đăng nhập / token hết hạn / mất mạng | Bấm lối tắt **"Gia hạn đăng nhập Claude"** (các biên bản lỗi tự tạo lại); mất mạng thì chờ, chương trình tự thử lại |
 | HTML có cảnh báo "đoạn bị lỗi chép lời" | Whisper lỗi trên đoạn đó | Xem `chunk_XXX_*.err` (có traceback), sửa rồi `reprocess.cmd` |
 | Một cuộc họp ra 2 file HTML | Teams mất âm thanh lâu hơn `end_grace_min` | Tăng `end_grace_min` |
-| Hai cuộc họp liền nhau thành 1 file HTML | Cách nhau dưới `end_grace_min` | Giảm `end_grace_min` |
+| Hai cuộc họp liền nhau thành 1 file HTML | Cách nhau dưới `end_grace_min` và không chọn "Cuộc họp khác" khi được hỏi | Lần sau chọn **"Cuộc họp khác"**; hoặc giảm `end_grace_min` |
 | Phần "Người khác" trống (HTML cảnh báo "Không thu được âm thanh từ loa") | Teams phát ra thiết bị khác loa mặc định của Windows | Trong Teams > Cài đặt > Thiết bị chọn loa/mic **"Default"**, để Teams luôn dùng đúng thiết bị mà chương trình đang ghi |
 | HTML có cảnh báo "Có khoảng KHÔNG ghi âm được" | Thiết bị bị rút/lỗi, đổi thiết bị, Teams rớt mạng, hoặc chương trình khởi động lại | Xem giờ và lý do trong cảnh báo. Đổi thiết bị thường chỉ mất vài giây; khoảng dài nghĩa là thiết bị không mở lại được (xem `session.log`) |
 | Transcript bị lặp nội dung | Dùng loa ngoài nên mic thu lại tiếng loa | Dùng tai nghe |
@@ -402,7 +480,7 @@ Không bao giờ xóa audio của cuộc họp đang ghi hoặc đang xử lý. 
 - Chỉ nhận diện **app Teams desktop**. Teams web, Zoom, Google Meet chưa được hỗ trợ.
 - "Tôi" / "Người khác" chỉ tách theo nguồn (mic hay loa), **không tách được từng người** trong nhóm "Người khác".
 - Ở ranh giới giữa 2 file, một từ đang nói dở có thể bị Whisper nghe sai (âm thanh không mất, chỉ bị cắt đôi).
-- Chương trình ghi **loa/mic mặc định của Windows**. Khi thiết bị mặc định đổi (cắm/rút tai nghe, Bluetooth) nó tự chuyển theo trong vòng ~3 giây; vài giây đó không có âm thanh và được ghi chú trong biên bản. Nếu Teams được đặt dùng một thiết bị cố định khác với mặc định của Windows, phần "Người khác"/"Tôi" có thể trống: chọn "Default" trong Teams.
+- Chương trình ghi **loa/mic mà Teams đang dùng**. Khi thiết bị đổi (cắm/rút tai nghe, Bluetooth) nó tự chuyển theo trong vòng vài giây; vài giây đó không có âm thanh và được ghi chú trong biên bản. Nếu vẫn trống phần "Người khác"/"Tôi" (có thông báo), chọn "Default" trong Teams > Cài đặt > Thiết bị.
 - Máy ngủ giữa cuộc họp thì mất phần ghi trong lúc ngủ.
 - Biên bản ra sau khi rời họp khoảng `end_grace_min` phút + 30 giây + thời gian Claude viết.
 - Chép lời chạy trong lúc họp: trên GPU gần như không ảnh hưởng; trên CPU Whisper dùng một nửa số nhân để chừa chỗ cho Teams.
@@ -425,6 +503,7 @@ Gỡ tự khởi động (task và khóa Run), dừng tiến trình, xóa `.venv
 
 ```
 CAI_DAT.cmd              # bấm đúp để cài (người không biết code)
+CAP_NHAT.cmd             # bấm đúp để cập nhật bản mới (giữ cấu hình + dữ liệu)
 GO_CAI_DAT.cmd           # bấm đúp để gỡ
 meeting_recorder.py      # logic chính: phát hiện họp, ghi chunk, tạm dừng/ghi tiếp, worker, recap, html, supervisor
 setup_tool.py            # tự khởi động (schtasks XML / khóa Run), start/stop, status, settings (chỉ dùng stdlib)
@@ -433,7 +512,7 @@ requirements.txt         # thư viện đã khóa phiên bản
 requirements-gpu.txt     # thư viện CUDA (chỉ máy có GPU NVIDIA)
 scripts\                 # chạy bằng cmd.exe, không cần PowerShell
   install.cmd  register_task.cmd  status.cmd  selftest.cmd  test_record.cmd
-  reprocess.cmd  restart.cmd  uninstall.cmd  _python.cmd (nội bộ)
+  reprocess.cmd  restart.cmd  uninstall.cmd  gia_han_token.cmd  tao_lai_bien_ban.cmd  _python.cmd (nội bộ)
 data\  logs\  settings.ini  .venv\     # tạo khi chạy, không commit
 ```
 
@@ -443,5 +522,4 @@ data\  logs\  settings.ini  .venv\     # tạo khi chạy, không commit
 - **Nén audio** (Opus/FLAC) sau khi chép lời để giảm dung lượng.
 - **Model tiếng Việt chuyên biệt**: PhoWhisper (VinAI). Nên so sánh với large-v3 trên bản ghi thật.
 - **Tách từng người nói**: WhisperX + pyannote.
-- **Thông báo Windows** khi lỗi (mic bị chặn, token hết hạn, ổ đầy).
 - **Hỗ trợ Zoom / Google Meet / Teams web**.
